@@ -52,12 +52,27 @@ sudo bash deploy.sh
 
 正式申请是单独的部署阶段。以下步骤会涉及私有凭据、受控基础设施和费用，默认命令不会执行这些操作。
 
-1. 准备独立私有 Gitea 仓库，初始化 main 并配置保护分支与独立审批人。写机器人可建分支及 PR，只读机器人用于重新核对已合并内容。禁止机器人直接推送或合并到 main。
-2. 准备 Appsmith、Gitea 和申请服务三个受信任的 HTTPS 地址。参考 nginx.example.conf。首次运行 `sudo bash install.sh`，输入写和读令牌。只读安装不会生成正式部署白名单。正式上线前，管理员单独审核 /etc/gitprobe-ec2/catalog.json 的目标、人员、AMI、规格、网络、已获准的 SSH 密钥对及容量上限，填入实际 appsmith、gitea、repo 和 bot。用 `sudo python3 git-read-check.py` 检查仓库访问。不要覆盖已绑定的其他目标。
+1. 准备独立私有 Gitea 仓库，初始化默认分支 main。写机器人拥有写权限和 write:repository 令牌，读取机器人仅有读权限和 read:repository 令牌。管理员在机器人用户详情签发令牌。安装前可在私密终端执行 `python3 git-read-check.py --preinstall --repo OWNER/REPO`，输入 Gitea 的 HTTPS 根地址，核对仓库全名及大小写，先输入写令牌、再输入读令牌。这一步只验证读取和权限，不保存令牌，不合并 PR。
+2. 远端 Gitea 使用可信 HTTPS。原实验同机 HTTP 9173 可用下方自检。首次运行 `sudo bash install.sh`，输入写和读令牌。只读安装不会生成正式部署白名单。正式上线前，管理员单独审核 /etc/gitprobe-ec2/catalog.json 的目标、人员、AMI、规格、网络、已获准的 SSH 密钥对及容量上限，填入实际 appsmith、gitea、repo 和 bot。用 `sudo python3 git-read-check.py` 检查仓库访问。不要覆盖已绑定的其他目标。
 3. 在非公开目录用 stack.py 和实际目录生成本账号模板。核对区域、QueryAnchorId、UploadAnchorId 和两张客户端证书对应的 QueryCN、UploadCN。通过本账号 CloudFormation 管理员部署，保持 EnableApply=false。只给独立审批人授权 ReviewActionArn 对应的 PutApprovalResult。
-4. 安全传输堆栈输出数组，使用 admin.py bind 配置目标，执行 preflight.py 后再启动 gitprobe-ec2-upload 和 gitprobe-ec2。仅向 Gitea 开放 /internal/gitea，使用独立的 Webhook Secret，事件为 Pull Request。上传服务只在回环地址运行。
+4. 安全传输堆栈输出数组，使用 admin.py bind 配置目标，执行 preflight.py 后再启动 gitprobe-ec2-upload 和 gitprobe-ec2。上传服务只在回环地址运行。按下方模式决定是否配置 Webhook。
 5. 用 admin.py issue 给获准申请人签发个人凭证。执行 `python3 appsmith.py https://实际申请服务域名/` 生成正式 Iframe 导入文件。正式页面按个人权限获取选项、提交申请、查看 PR 和执行状态。不要把管理员取数页的事件代码带到正式页面。
 6. 第一单验证 Gitea 合并、S3 版本、计划与审批后选择拒绝。实际创建需要另行批准开启 EnableApply 并审核新申请。此产品没有自动删除功能。
+
+### 同机 Gitea 与单人联调
+
+原主机上执行 `sudo python3 git-read-check.py --preinstall --local --repo OWNER/REPO`。只使用 /etc/gitea-lab/app.ini 的 HTTP_ADDR 和 HTTP_PORT，不使用对外 ROOT_URL。确认目标后输入仓库全名和两个令牌。预检只发 GET，不落盘。把显示的本机根地址填入 catalog.json 的 gitea。仅接受本机网卡绑定的内网 IPv4 或 127.0.0.1 和端口 9173，不走环境代理，不跟随跳转。异机 HTTP 不受支持。
+
+联调可将 appsmith 设为 JSON null 来禁止嵌入，服务启动后，在受信工作站上通过 `ssh -N -L 127.0.0.1:19182:127.0.0.1:9182 USER@HOST` 打开本地隧道，浏览器访问 `http://127.0.0.1:19182/`，仅在此处输入个人申请凭证。多人正式使用时为申请站点配置内网 HTTPS（见 nginx.example.conf），并使用实际受信的 Appsmith HTTPS 来源。不要把 9182 或 9183 暴露到公网。
+
+### 选择合并模式
+
+按目标在私有 catalog.json 的 targets 数组中设置 `auto_merge`，与 enabled、policy 同级，必须使用 JSON 布尔值。该开关在应用侧生效，无需修改 AWS 策略或重建栈。检查旧版服务是否已更新，拉取仓库本身不会替换 /opt/gitprobe-ec2 中已安装的副本。
+
+- `true` 表示自动合并。仓库须启用合并请求和创建合并提交，允许写机器人合并到 main。只处理新申请产生的同仓库 PR。校验机器人、分支、单次提交、唯一新增的申请文件及内容后，按固定 head_commit_id 普通合并，不强制合并。服务主动回读合并结果，自动模式不需要 Webhook。读取机器人再次核对合并提交与原始工单，只将 request.json 打包上传到专用 S3 桶的 ec2/source.zip。不会扫描或投递无关的 main 推送。没有分支保护时，有写权限的成员仍能在平台之外直接修改 main。
+- `false` 或省略时保持人工模式。建议保护 main 并限制合并人员。仅向 Gitea 开放 /internal/gitea，使用独立的 Webhook Secret，事件为 Pull Request。旧工单仍按原模式执行，关闭自动模式会阻止未完成的自动合并或投递。
+
+自动模式的顺序为 auto_pending → merging → delivering → queued → planning → approval。前端显示 queued 代表已记录 S3 对象版本，仍须核对 EventBridge 和 CodePipeline。此开关不会取消 AWS Review，也不会开启 EnableApply。只读的 9184 和旧 Appsmith 核对页不能提交 PR，需使用 9182 对应的 HTTPS 正式页面。若 Iframe 沙箱阻止授权请求，可从 Appsmith 打开新标签使用正式站点。
 
 ## 本地测试
 

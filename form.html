@@ -73,7 +73,7 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div class="note">仅分配私有 IPv4 地址，强制使用 IMDSv2。实例和加密系统盘按实际使用计费。</div>
 <button id="review" class="primary" form="request" disabled>核对申请　→</button>
 <small id="hint">提交后进入审批流程</small>
-<div class="flow"><strong>审批与交付</strong><ol><li><b>1</b>填写申请并校验资源</li><li><b>2</b>Gitea 合并审核</li><li><b>3</b>生成 Terraform 计划</li><li><b>4</b>AWS 人工审批</li><li><b>5</b>执行计划并回填结果</li></ol></div>
+<div class="flow"><strong>审批与交付</strong><ol><li><b>1</b>填写申请并校验资源</li><li><b>2</b><span id="mergeStep">Gitea 合并审核</span></li><li><b>3</b>生成 Terraform 计划</li><li><b>4</b>AWS 人工审批</li><li><b>5</b>执行计划并回填结果</li></ol></div>
 </aside></div></div>
 <div id="history" hidden><div class="title"><div><h1>我的申请</h1><p id="histHint">仅展示本人有权限查看的最近 100 条申请。</p></div><button id="refresh">↻　刷新状态</button></div><article id="items"></article></div>
 </main>
@@ -85,6 +85,7 @@ const $=id=>document.getElementById(id), show=(id,v)=>$(id).hidden=!v, txt=(id,v
 const val=id=>$(id).value, el=(tag,s)=>{let n=document.createElement(tag); n.textContent=s;return n};
 let token="",targets=[],inv=null,stamp=0,submission,locked=false,records=[],idem=null,previous=null;
 const stages={pending:"创建 PR 中",review:"待 Gitea 审核",closed:"PR 已关闭",await_hook:"等待合并通知",queued:"等待流水线",planning:"生成计划中",approval:"待 AWS 审批",applying:"执行中",done:"已交付",failed:"流水线失败",review_failed:"审批未通过或超时",blocked:"已阻止"};
+Object.assign(stages,{auto_pending:"创建自动合并申请",merging:"核对并合并 PR",delivering:"核对合并结果并投递 AWS"});
 const uuid=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");
 function warn(e){show("notice",!!e);txt("notice",e?e.message:"");if(e)$("notice").scrollIntoView({block:"center"})}
 async function api(path,body,key){
@@ -128,6 +129,8 @@ async function load(){
  const s=++stamp,t=selected(targets,"target");
  warn();inv=null;$("summary").replaceChildren();show("fields",false);$("review").disabled=true;
  if(!t){warn(Error("暂无已授权的部署目标，请联系管理员"));return}
+ txt("mergeStep",t.auto_merge?"Gitea 自动合并":"Gitea 合并审核");
+ if(!DEMO)txt("hint",t.auto_merge?"提交后自动合并并投递 AWS":"提交后等待 Gitea 审核");
  txt("region","AWS　·　"+t.region);show("busy",true);
  try{let data=await api("options/"+t.id);if(stamp!==s)return;
  inv=data;fill("image",inv.images,x=>x.label+" · "+x.arch);fill("vpc",inv.networks,x=>x.label);fill("key",inv.keys,x=>x.id);
@@ -147,7 +150,8 @@ $("request").onsubmit=async e=>{
  $("review").disabled=true;locked=true;
  try{await api("preview",b);if(!inv||JSON.stringify(b)!==JSON.stringify(value()))throw Error("表单已变更，请重新核对。");
  submission=b;if(JSON.stringify(b)!==previous){idem=uuid();previous=JSON.stringify(b)}
- details($("details"),b);show("error",false);txt("warning",DEMO?"演示数据仅在当前页面中有效，不会提交到 Gitea 或 AWS。":"提交将创建 Gitea 审核单。AWS 审批通过并执行后会产生费用。");
+ details($("details"),b);show("error",false);txt("warning",DEMO?"演示数据仅在当前页面中有效，不会提交到 Gitea 或 AWS。":
+   (selected(targets,"target").auto_merge?"此申请将自动合并到 main 并投递 AWS。":"此申请需要 Gitea 审核。")+"流水线可能产生费用，创建实例仍需 AWS 审批。");
  $("dialog").showModal()
  }catch(e){warn(e)}finally{locked=false;$("review").disabled=!inv}
 };

@@ -5,7 +5,7 @@ import requests
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.responses import HTMLResponse, JSONResponse
 from common import (ROOT, db, settings, targets, target, session, AWS_CONFIG,
-                    secret, git, merged, document)
+                    secret, git, merged, document, check_pr, GitError)
 from policy import (inventory, check_ticket, validate, require, digest, encode, matches, Denied)
 
 log=logging.getLogger("uvicorn.error")
@@ -20,6 +20,9 @@ def init():
           due INTEGER DEFAULT 0, err TEXT DEFAULT '', UNIQUE(owner,idem));
         CREATE TABLE IF NOT EXISTS events(pr INTEGER PRIMARY KEY, sha TEXT);
         """)
+        # Only new auto_pending jobs opt in. Existing pending/review jobs keep their original path.
+        if "merge_head" not in {col["name"] for col in c.execute("PRAGMA table_info(jobs)")}:
+            c.execute("ALTER TABLE jobs ADD COLUMN merge_head TEXT")
 
 
 def change(r,**values):
@@ -49,16 +52,29 @@ def inspect(data,user):
     return t,validate(data["params"],get_options(t))
 
 
-def publish(ticket):
+def private_repo():
+    repo=git("")
+    require(repo["full_name"]==settings()["repo"] and repo["private"] is True
+            and repo["default_branch"]=="main" and not repo.get("archived"),
+            "自动合并需要指定的私有仓库和默认分支 main")
+    require(repo.get("has_pull_requests") and repo.get("allow_merge_commits"),
+            "请在 Gitea 启用合并请求和创建合并提交")
+
+
+def publish(ticket,auto=False):
     rid=ticket["id"]
     branch="ec2/"+rid
     path="requests/"+rid+".json"
     file=git("contents/"+path+"?ref="+branch,allow404=True)
     if file is None:
-        git("contents/"+path,{"branch":"main","new_branch":branch,
+        created=git("contents/"+path,{"branch":"main","new_branch":branch,
             "content":base64.b64encode(document(ticket)).decode(),"message":"EC2 request "+rid})
+        head=created["commit"]["sha"] if auto else None
     else:
         require(base64.b64decode(file["content"])==document(ticket),"分支已被修改")
+        head=file.get("last_commit_sha") if auto else None
+    if auto:
+        require(matches(r"[0-9a-f]{40}(?:[0-9a-f]{24})?",head),"无法锁定申请文件的提交版本")
     title="EC2 "+ticket["target"]+" / "+ticket["params"]["name"]+" / "+rid
     # Recover a PR if the previous HTTP response was lost.
     page=1
@@ -66,13 +82,59 @@ def publish(ticket):
         rows=git("pulls?state=all&sort=recentupdate&limit=50&page="+str(page))
         for row in rows:
             if row["head"]["ref"]==branch and row["base"]["ref"]=="main" and row["user"]["login"]==settings()["bot"]:
-                return row["number"]
+                return row["number"],head
         if not rows:
             break
         page+=1
+    mode="通过校验后自动合并。" if auto else "请核对唯一的请求文件及用途。"
     pr=git("pulls",{"head":branch,"base":"main","title":title,
-        "body":"申请人 "+ticket["user"]+"\n\n请核对唯一的请求文件及用途。合并后仍需在 AWS 审批实际计划。\n\nSHA256 "+digest(ticket)})
-    return pr["number"]
+        "body":"申请人 "+ticket["user"]+"\n\n"+mode+"合并后仍需在 AWS 审批实际计划。\n\nSHA256 "+digest(ticket)})
+    return pr["number"],head
+
+
+class MergePending(RuntimeError):
+    pass
+
+
+def auto_merge(r,ticket):
+    """Merge only the request's original single-file commit; never force a merge."""
+    number,head=r["pr"],r["merge_head"]
+    ref="pulls/"+str(number)
+    pr=git(ref)
+    check_pr(pr,number,ticket)
+    if pr.get("merged") is False and pr.get("state")=="closed":
+        return dict(stage="closed")
+    require(matches(r"[0-9a-f]{40}(?:[0-9a-f]{24})?",head)
+            and pr["head"].get("sha")==head,"PR 分支已变化，停止合并和投递")
+    path="requests/"+ticket["id"]+".json"
+    commit=git("git/commits/"+head)
+    parents=commit.get("parents") or []
+    files=commit.get("files") or []
+    require(commit.get("sha")==head and len(parents)==1 and parents[0]["sha"]==pr.get("merge_base")
+            and pr.get("changed_files")==1 and len(files)==1
+            and files[0]["filename"]==path and files[0]["status"]=="added",
+            "仅允许一个提交新增当前申请 JSON")
+    require(git("raw/"+path+"?ref="+head)==document(ticket),"待合并文件与原申请不一致")
+    if pr.get("merged") is False:
+        require(pr.get("state")=="open","PR 状态异常")
+        if pr.get("mergeable") is not True:
+            raise MergePending("等待 Gitea 判断可合并性，检查合并冲突")
+        try:
+            git(ref+"/merge",{"do":"merge","head_commit_id":head,
+                              "force_merge":False,"delete_branch_after_merge":False})
+        except GitError as e:
+            if e.status not in (405,409):
+                raise
+            # A concurrent merge can complete while this POST is in flight.
+        pr=git(ref)
+        check_pr(pr,number,ticket)
+        if pr.get("merged") is not True:
+            raise MergePending("Gitea 尚未合并，请检查冲突、合并方式和写入权限")
+    sha=pr.get("merge_commit_sha")
+    require(pr.get("merged") is True and pr["head"].get("sha")==head
+            and (pr.get("merged_by") or {}).get("login")==settings()["bot"]
+            and matches(r"[0-9a-f]{40}(?:[0-9a-f]{24})?",sha),"合并身份或提交不匹配")
+    return dict(stage="delivering",sha=sha)
 
 
 def event(raw,signature,kind):
@@ -141,9 +203,22 @@ def advance(r):
     stage=r["stage"]
     t=target(ticket["target"],ticket["user"])
     require(ticket["policy"]==digest(t["policy"]),"策略已变更，请人工核对")
-    if stage=="pending":
-        return dict(stage="review",pr=publish(ticket))
-    if stage in ("review","await_hook"):
+    auto=stage in ("auto_pending","merging","delivering")
+    if auto:
+        require(t.get("auto_merge") is True,"目标已关闭自动合并，请重新核对申请")
+        private_repo()
+    if stage in ("pending","auto_pending"):
+        if auto:
+            check_ticket(ticket,t["policy"],get_options(t))
+        number,head=publish(ticket,auto)
+        return dict(stage="merging" if auto else "review",pr=number,merge_head=head)
+    if stage=="merging":
+        check_ticket(ticket,t["policy"],get_options(t))
+        return auto_merge(r,ticket)
+    if stage=="delivering":
+        # The authenticated PR API confirms the merge. No webhook dependency in this mode.
+        sha=r["sha"]
+    elif stage in ("review","await_hook"):
         with db() as c:
             hook=c.execute("SELECT sha FROM events WHERE pr=?",(r["pr"],)).fetchone()
         if not hook:
@@ -152,14 +227,19 @@ def advance(r):
                 return dict(stage="await_hook")
             return dict(stage="closed" if pr["state"]=="closed" else "review")
         sha=hook["sha"]
-        merged(r["pr"],sha,ticket)
-        check_ticket(ticket,t["policy"],get_options(t))
-        resp=requests.post("http://127.0.0.1:9183/deliver",json=dict(pr=r["pr"],sha=sha,ticket=ticket),
-            headers={"X-Internal":secret("internal.key")},timeout=65,allow_redirects=False)
-        require(resp.status_code!=409,"上传服务拒绝该申请")
-        resp.raise_for_status()
-        return dict(stage="queued",sha=sha,version=resp.json()["version"])
-    return pipeline(t,r)
+    else:
+        return pipeline(t,r)
+    return deliver(r,t,ticket,sha)
+
+
+def deliver(r,t,ticket,sha):
+    merged(r["pr"],sha,ticket)
+    check_ticket(ticket,t["policy"],get_options(t))
+    resp=requests.post("http://127.0.0.1:9183/deliver",json=dict(pr=r["pr"],sha=sha,ticket=ticket),
+        headers={"X-Internal":secret("internal.key")},timeout=65,allow_redirects=False)
+    require(resp.status_code!=409,"上传服务拒绝该申请")
+    resp.raise_for_status()
+    return dict(stage="queued",sha=sha,version=resp.json()["version"])
 
 
 def cycle():
@@ -170,13 +250,21 @@ def cycle():
         return False
     try:
         updates=advance(row)
-        change(row,**updates,due=time.time()+30,tries=0,err="")
+        delay=0 if updates["stage"] in ("merging","delivering") else 30
+        change(row,**updates,due=time.time()+delay,tries=0,err="")
     except Denied as e:
         change(row,stage="blocked",err=str(e))
+    except MergePending as e:
+        n=row["tries"]+1
+        if n>=8:
+            change(row,stage="blocked",err=str(e))
+        else:
+            change(row,tries=n,due=time.time()+min(30,2**n),err=str(e))
     except Exception as e:
         n=row["tries"]+1
         log.warning("Job %s attempt %s: %s",row["id"],n,type(e).__name__)
-        change(row,tries=n,due=time.time()+min(300,2**min(n,9)),err="外部服务异常，后台重试中")
+        message=str(e) if isinstance(e,GitError) else "外部服务异常"
+        change(row,tries=n,due=time.time()+min(300,2**min(n,9)),err=message+"，后台重试中")
     return True
 
 
@@ -221,8 +309,9 @@ async def fail(req,exc):
 @app.get("/")
 def index():
     html=(Path(__file__).parent/"form.html").read_text(encoding="utf8")
+    origin=settings().get("appsmith") or "'none'"
     return HTMLResponse(html,headers={"Content-Security-Policy":
-        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors "+settings()["appsmith"]})
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors "+origin})
 
 
 @app.get("/health")
@@ -239,7 +328,8 @@ async def hook(request:Request):
 
 @app.get("/api/v2/targets")
 def choices(user=Depends(current)):
-    return {"user":user,"targets":[{k:t["policy"][k] for k in ("id","app","environment","site","region")} for t in targets(user)]}
+    return {"user":user,"targets":[dict({k:t["policy"][k] for k in ("id","app","environment","site","region")},
+            auto_merge=t.get("auto_merge",False)) for t in targets(user)]}
 
 
 @app.get("/api/v2/options/{key}")
@@ -273,7 +363,7 @@ def create(data:dict,idempotency_key:str=Header(),user=Depends(current)):
         if saved:
             return saved
         c.execute("INSERT INTO jobs(id,owner,idem,ticket,stage) VALUES (?,?,?,?,?)",
-                  (r["id"],user,idempotency_key,encode(r).decode(),"pending"))
+                  (r["id"],user,idempotency_key,encode(r).decode(),"auto_pending" if t.get("auto_merge") else "pending"))
     return {"id":r["id"]}
 
 

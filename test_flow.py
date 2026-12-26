@@ -1,9 +1,9 @@
 """Offline contract tests. No access to actual AWS, credentials or Git repositories."""
-import base64, copy, hashlib, hmac, io, json, tempfile, unittest, zipfile
+import base64, copy, hashlib, hmac, io, json, runpy, tempfile, unittest, zipfile
 from pathlib import Path
 from unittest.mock import Mock,patch
 from fastapi.testclient import TestClient
-import api, common, policy, runner, stack, upload, appsmith, admin
+import api, common, policy, runner, stack, upload, appsmith, admin, git_endpoint
 
 ROOT=Path(__file__).parent
 V="vpc-1234567890abcdef0"
@@ -17,6 +17,7 @@ HOOK="b"*32
 
 def fixture():
     c=json.loads((ROOT/"catalog.example.json").read_text(encoding="utf8").replace("-00000000000000000","-1234567890abcdef0"))
+    c["gitea"]="https://git.example.org"
     t=c["targets"][0]
     t["policy"]["keys"]=["ops-key"]
     t["enabled"]=True
@@ -98,6 +99,204 @@ class Flow(unittest.TestCase):
             inv=copy.deepcopy(self.inv)
             inv["types"][0][key]=value
             self.assertRaises(policy.Denied,policy.validate,self.d,inv)
+
+    def auto_job(self):
+        self.t["auto_merge"]=True
+        (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+        self.assertTrue(self.client.get("/api/v2/targets").json()["targets"][0]["auto_merge"])
+        rid=self.client.post(self.url,json=self.body).json()["id"]
+        repo=dict(full_name=self.cfg["repo"],private=True,default_branch="main",
+                  has_pull_requests=True,allow_merge_commits=True)
+        self.repo=repo
+        self.pr=dict(number=12,merged=False,mergeable=True,state="open",base=dict(ref="main",repo=repo),
+                     head=dict(ref="ec2/"+rid,repo=repo,sha="a"*40),user=dict(login=self.cfg["bot"]),
+                     merge_base="b"*40,changed_files=1)
+        self.commit=dict(sha="a"*40,parents=[dict(sha="b"*40)],
+                         files=[dict(filename="requests/"+rid+".json",status="added")])
+        self.merges=[]
+        self.lost=False
+        def git(path,body=None,allow404=False):
+            if not path:
+                return repo
+            if path.startswith("contents/"):
+                if not body:
+                    return None
+                self.file=base64.b64decode(body["content"])
+                return dict(commit=dict(sha="a"*40))
+            if path.startswith("pulls?"):
+                return []
+            if path=="pulls" or path=="pulls/12":
+                return copy.deepcopy(self.pr)
+            if path=="git/commits/"+"a"*40:
+                return self.commit
+            if path.startswith("raw/"):
+                self.assertIn(path,["raw/requests/"+rid+".json?ref="+s for s in ("a"*40,SHA)])
+                return self.file
+            if path=="pulls/12/merge":
+                self.merges.append(body)
+                self.pr.update(merged=True,state="closed",merged_by=self.pr["user"],merge_commit_sha=SHA)
+                if self.lost:
+                    raise TimeoutError
+                return None
+            raise AssertionError(path)
+        for module in (api,common):
+            self.enterContext(patch.object(module,"git",git))
+        self.assertTrue(api.cycle())
+        with common.db() as con:
+            job=con.execute("SELECT * FROM jobs").fetchone()
+        self.assertEqual(job["stage"],"merging")
+        return job
+
+    def test_auto_to_versioned_s3_without_webhook(self):
+        job=self.auto_job()
+        self.assertTrue(api.cycle())
+        self.assertEqual(self.merges,[{"do":"merge","head_commit_id":"a"*40,"force_merge":False,
+                                      "delete_branch_after_merge":False}])
+        self.assertEqual(self.client.get(self.url).json()[0]["stage"],"delivering")
+        self.ec2.put_object.return_value={"VersionId":"v12"}
+        def send(url,**kwargs):
+            self.assertEqual(url,"http://127.0.0.1:9183/deliver")
+            version=upload.deliver(kwargs["json"])
+            self.assertEqual(version,upload.deliver(kwargs["json"]))
+            return Mock(status_code=200,json=lambda:{"version":version})
+        with patch.object(upload,"session",return_value=self.aws),patch.object(api.requests,"post",send):
+            self.assertTrue(api.cycle())
+        self.ec2.put_object.assert_called_once()
+        args=self.ec2.put_object.call_args.kwargs
+        self.assertEqual(args["Key"],"ec2/source.zip")
+        self.assertEqual(args["ExpectedBucketOwner"],self.p["account"])
+        with zipfile.ZipFile(io.BytesIO(args["Body"])) as z:
+            self.assertEqual(z.namelist(),["request.json"])
+            self.assertEqual(json.loads(z.read("request.json")),dict(ticket=json.loads(job["ticket"]),pr=12,sha=SHA))
+        with common.db() as con:
+            self.assertEqual(tuple(con.execute("SELECT stage,sha,version FROM jobs").fetchone()),("queued",SHA,"v12"))
+            self.assertEqual(con.execute("SELECT count(*) FROM events").fetchone()[0],0)
+
+    def test_auto_guard(self):
+        job=self.auto_job()
+        for obj,key,bad in [(self.pr["head"],"sha","c"*40),(self.pr["user"],"login","third-party"),
+                            (self.pr["base"],"ref","other"),(self.repo,"private",False),
+                            (self.repo,"allow_merge_commits",False),(self.pr,"changed_files",2),
+                            (self.commit,"files",self.commit["files"]*2),(self.commit,"parents",[]),
+                            (self.commit["files"][0],"status","modified")]:
+            with self.subTest(key=key),patch.dict(obj,{key:bad}):
+                self.assertRaises(policy.Denied,api.advance,job)
+        with patch.dict(self.pr,mergeable=False):
+            self.assertRaises(api.MergePending,api.advance,job)
+        with patch.dict(self.pr,state="closed"):
+            self.assertEqual(api.advance(job),dict(stage="closed"))
+        with patch.dict(self.pr,merged=True,merged_by={"login":"other"},merge_commit_sha=SHA):
+            self.assertRaises(policy.Denied,api.advance,job)
+        self.file+=b" "
+        self.assertTrue(api.cycle())
+        self.assertEqual(self.client.get(self.url).json()[0]["stage"],"blocked")
+        self.assertFalse(self.merges)
+
+    def test_auto_recovery_and_post_merge_recheck(self):
+        job=self.auto_job()
+        self.lost=True
+        self.assertRaises(TimeoutError,api.advance,job)
+        self.assertTrue(api.cycle())
+        self.assertEqual(len(self.merges),1)
+        self.file+=b" "
+        with patch.object(api.requests,"post") as delivery:
+            self.assertTrue(api.cycle())
+            delivery.assert_not_called()
+        self.assertEqual(self.client.get(self.url).json()[0]["stage"],"blocked")
+
+    def test_auto_config_does_not_convert_existing_requests(self):
+        self.client.post(self.url,json=self.body)
+        self.t["auto_merge"]=True
+        (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+        api.init()
+        with patch.object(api,"publish",return_value=(19,None)) as action:
+            self.assertTrue(api.cycle())
+            self.assertFalse(action.call_args.args[1])
+        self.assertEqual(self.client.get(self.url).json()[0]["stage"],"review")
+        self.t["auto_merge"]="false"
+        (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+        self.assertRaises(policy.Denied,common.target,"hk-test")
+
+    def test_auto_pause(self):
+        job=self.auto_job()
+        self.t["auto_merge"]=False
+        (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+        self.assertRaises(policy.Denied,api.advance,job)
+        self.assertFalse(self.merges)
+
+    def test_merge_conflict_rechecks_without_force(self):
+        job=self.auto_job()
+        original=api.git
+        def conflict(path,body=None,allow404=False):
+            if body:
+                self.assertEqual(path,"pulls/12/merge")
+                self.assertIs(body["force_merge"],False)
+                raise common.GitError(409)
+            return original(path)
+        with patch.object(api,"git",conflict):
+            self.assertRaises(api.MergePending,api.advance,job)
+            self.assertTrue(api.cycle())
+        with common.db() as con:
+            row=con.execute("SELECT * FROM jobs").fetchone()
+        self.assertEqual((row["stage"],row["tries"]),("merging",1))
+        self.pr["head"]["sha"]="c"*40
+        self.assertRaises(policy.Denied,api.advance,row)
+        self.assertFalse(self.merges)
+
+    def test_preinstall_read_only(self):
+        name="owner/EC2-requests"
+        calls=[]
+        def reply(req,timeout):
+            calls.append((req.get_method(),req.full_url))
+            self.assertIn(req.get_header("Authorization"),("token "+"A"*32,"token "+"B"*32))
+            data=dict(private=True,default_branch="main",full_name=name,has_pull_requests=True,
+                      allow_merge_commits=True,permissions=dict(pull=True,push=len(calls)<=3,admin=False))
+            return io.BytesIO(policy.encode(data))
+        self.enterContext(patch("sys.argv",["check","--preinstall","--local","--repo",name]))
+        self.enterContext(patch("sys.stdin.isatty",return_value=True))
+        self.enterContext(patch("builtins.input",return_value=name))
+        self.enterContext(patch("getpass.getpass",side_effect=["A"*32,"B"*32]))
+        self.enterContext(patch("git_endpoint.lab_url",return_value="http://10.10.3.1:9173"))
+        self.enterContext(patch("git_endpoint.subprocess.check_output",return_value=b'[{"addr_info":[{"local":"10.10.3.1"}]}]'))
+        opener=self.enterContext(patch("urllib.request.build_opener"))
+        opener.return_value.open.side_effect=reply
+        output=self.enterContext(patch("builtins.print"))
+        runpy.run_path(str(ROOT/"git-read-check.py"),run_name="__main__")
+        self.assertEqual(len(calls),6)
+        self.assertTrue(all(method=="GET" and url.startswith("http://10.10.3.1:9173/api/v1/repos/"+name)
+                            for method,url in calls))
+        self.assertNotIn("A"*32,str(output.call_args_list))
+        self.assertNotIn("B"*32,str(output.call_args_list))
+
+    def test_git_merge_no_content(self):
+        with patch.object(common.requests,"request") as send:
+            for status in (200,204):
+                send.return_value=Mock(status_code=status,content=b"")
+                self.assertIsNone(common.git("pulls/12/merge",{"do":"merge"}))
+                self.assertEqual(send.call_args.args[0],"POST")
+            send.return_value=Mock(status_code=409,content=b"conflict")
+            self.assertRaises(common.GitError,common.git,"pulls/12/merge",{"do":"merge"})
+
+    def test_same_host_gitea(self):
+        cfg=common.ROOT/"app.ini"
+        cfg.write_text("APP_NAME = Lab\n[server]\nPROTOCOL = http\nHTTP_ADDR = 10.10.3.1\nHTTP_PORT = 9173\nROOT_URL = https://external.invalid/\n")
+        ips=policy.encode([dict(addr_info=[dict(local="10.10.3.1")])])
+        with patch.object(git_endpoint.subprocess,"check_output",return_value=ips):
+            url=git_endpoint.lab_url(cfg)
+            self.assertEqual(url,"http://10.10.3.1:9173")
+            for other in ("http://10.10.3.2:9173","http://10.10.3.1:80","http://evil.test:9173",
+                          "http://10.10.3.1:9173@evil.test:9173","http://0.0.0.0:9173","http://192.0.2.10:9173"):
+                self.assertRaises(ValueError,git_endpoint.local_http,other)
+            self.cfg.update(gitea=url,appsmith=None)
+            (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+            self.assertIn("frame-ancestors 'none'",self.client.get("/").headers["content-security-policy"])
+            with patch.object(common.requests,"Session") as factory:
+                client=factory.return_value.__enter__.return_value
+                client.request.return_value=Mock(status_code=302)
+                self.assertRaises(common.GitError,common.git,"pulls/12")
+                self.assertFalse(client.trust_env)
+                self.assertFalse(client.request.call_args.kwargs["allow_redirects"])
+                self.assertEqual(client.request.call_args.args[1],url+"/api/v1/repos/"+self.cfg["repo"]+"/pulls/12")
 
     def test_pr_to_delivery(self):
         c=self.client

@@ -14,7 +14,7 @@ for cmd in ss openssl systemctl python3; do command -v "$cmd" >/dev/null; done
 [[ -x /opt/gitprobe/helper && -z $(ss -H -lnt '( sport = :9182 or sport = :9183 )') ]] || { echo "检查 helper 或本机端口 9182、9183"; exit 1; }
 python3 -c 'import sys,venv,ensurepip; assert sys.version_info >= (3,11)'
 install -d -m 0755 "$app"
-install -m 0644 common.py policy.py api.py upload.py form.html admin.py preflight.py stack.py runner.py main.tf requirements.txt appsmith.py "$app/"
+install -m 0644 common.py git_endpoint.py policy.py api.py upload.py form.html admin.py preflight.py stack.py runner.py main.tf requirements.txt appsmith.py "$app/"
 python3 -m venv "$app/venv"
 "$app/venv/bin/python" -m pip install --disable-pip-version-check -r "$app/requirements.txt"
 "$app/venv/bin/python" -m pip check
@@ -74,4 +74,4 @@ WantedBy=multi-user.target
 EOF
 done
 systemctl daemon-reload
-echo "已安装，服务尚未启动。按 README 配置 catalog、账号堆栈、Webhook 和 HTTPS。"
+echo "已安装，服务尚未启动。按 README 配置 catalog、AWS 堆栈和申请入口。自动合并模式不依赖 Webhook。"

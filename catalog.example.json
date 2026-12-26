@@ -6,6 +6,7 @@
   "targets": [
     {
       "enabled": false,
+      "auto_merge": false,
       "policy": {
         "id": "hk-test",
         "app": "gitprobe-lab",
