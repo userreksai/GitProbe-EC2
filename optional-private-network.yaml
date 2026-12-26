@@ -1,0 +1,53 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Optional isolated smoke-test subnet and security group for GitProbe EC2. No SSH ingress or Internet route.
+Parameters:
+  ApprovedVpc:
+    Type: AWS::EC2::VPC::Id
+  ApprovedAZ:
+    Type: AWS::EC2::AvailabilityZone::Name
+  ApprovedIPv4Cidr:
+    Type: String
+    Description: Choose a free subnet CIDR inside the approved VPC
+    AllowedPattern: '[0-9.]+/(1[6-9]|2[0-8])'
+Resources:
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ApprovedVpc
+      AvailabilityZone: !Ref ApprovedAZ
+      CidrBlock: !Ref ApprovedIPv4Cidr
+      MapPublicIpOnLaunch: false
+      AssignIpv6AddressOnCreation: false
+      Tags:
+        - Key: Name
+          Value: gitprobe-ec2-smoke-private
+  LocalOnly:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ApprovedVpc
+      Tags:
+        - Key: Name
+          Value: gitprobe-ec2-smoke-local
+  Binding:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref LocalOnly
+      SubnetId: !Ref PrivateSubnet
+  SmokeGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: No inbound or external outbound for EC2 creation tests
+      VpcId: !Ref ApprovedVpc
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+      Tags:
+        - Key: Name
+          Value: gitprobe-ec2-smoke
+Outputs:
+  Vpc:
+    Value: !Ref ApprovedVpc
+  Subnet:
+    Value: !Ref PrivateSubnet
+  Group:
+    Value: !GetAtt SmokeGroup.GroupId

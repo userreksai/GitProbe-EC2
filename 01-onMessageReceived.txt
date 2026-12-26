@@ -1,0 +1,11 @@
+{{ (async () => {
+  const m = Ec2Request.message;
+  if (!m || m.channel !== 'gitprobe-ro-06' || m.kind !== 'vpcs') return;
+  const response = { channel: 'gitprobe-ro-result', id: m.id, kind: m.kind };
+  try {
+    const rows = await GetPilotVpcs.run();
+    return postWindowMessage({ ...response, ok: true, payload: rows }, 'Ec2Request', '*');
+  } catch (e) {
+    return postWindowMessage({ ...response, ok: false }, 'Ec2Request', '*');
+  }
+})() }}

@@ -1,0 +1,358 @@
+{
+  "appsmith": "https://appsmith.example.invalid",
+  "gitea": "https://git.example.invalid",
+  "repo": "your-org/ec2-requests",
+  "bot": "git-ec2-bot",
+  "targets": [
+    {
+      "enabled": false,
+      "policy": {
+        "id": "hk-test",
+        "app": "gitprobe-lab",
+        "environment": "test",
+        "site": "hk",
+        "account": "111122223333",
+        "region": "ap-east-1",
+        "revision": 1,
+        "users": [
+          "ops.hk"
+        ],
+        "images": {
+          "ami-00000000000000000": {
+            "label": "Ubuntu 24.04 LTS",
+            "owner": "000000000000"
+          }
+        },
+        "types": [
+          "t3.micro",
+          "t3.small"
+        ],
+        "keys": [
+          "REPLACE_KEY"
+        ],
+        "networks": {
+          "vpc-00000000000000000": {
+            "label": "香港测试",
+            "subnets": [
+              "subnet-00000000000000000"
+            ],
+            "groups": [
+              "sg-00000000000000000"
+            ]
+          }
+        },
+        "max_disk": 100
+      },
+      "query": {
+        "profile": "ec2-hk-query",
+        "role": "REPLACE"
+      },
+      "upload": {
+        "profile": "ec2-hk-upload",
+        "role": "REPLACE"
+      },
+      "inbox": "replace-inbox",
+      "pipeline": "REPLACE"
+    },
+    {
+      "enabled": false,
+      "policy": {
+        "id": "a02-test",
+        "app": "gitprobe-lab",
+        "environment": "test",
+        "site": "a02",
+        "account": "000000000000",
+        "region": "ap-east-1",
+        "revision": 1,
+        "users": [
+          "ops.a02"
+        ],
+        "images": {
+          "ami-00000000000000000": {
+            "label": "Ubuntu 24.04 LTS",
+            "owner": "000000000000"
+          }
+        },
+        "types": [
+          "t3.micro",
+          "t3.small"
+        ],
+        "keys": [
+          "REPLACE_KEY"
+        ],
+        "networks": {
+          "vpc-00000000000000000": {
+            "label": "待配置 2",
+            "subnets": [
+              "subnet-00000000000000000"
+            ],
+            "groups": [
+              "sg-00000000000000000"
+            ]
+          }
+        },
+        "max_disk": 100
+      },
+      "query": {
+        "profile": "ec2-a02-query",
+        "role": "REPLACE"
+      },
+      "upload": {
+        "profile": "ec2-a02-upload",
+        "role": "REPLACE"
+      },
+      "inbox": "replace-inbox",
+      "pipeline": "REPLACE"
+    },
+    {
+      "enabled": false,
+      "policy": {
+        "id": "a03-test",
+        "app": "gitprobe-lab",
+        "environment": "test",
+        "site": "a03",
+        "account": "000000000000",
+        "region": "ap-east-1",
+        "revision": 1,
+        "users": [
+          "ops.a03"
+        ],
+        "images": {
+          "ami-00000000000000000": {
+            "label": "Ubuntu 24.04 LTS",
+            "owner": "000000000000"
+          }
+        },
+        "types": [
+          "t3.micro",
+          "t3.small"
+        ],
+        "keys": [
+          "REPLACE_KEY"
+        ],
+        "networks": {
+          "vpc-00000000000000000": {
+            "label": "待配置 3",
+            "subnets": [
+              "subnet-00000000000000000"
+            ],
+            "groups": [
+              "sg-00000000000000000"
+            ]
+          }
+        },
+        "max_disk": 100
+      },
+      "query": {
+        "profile": "ec2-a03-query",
+        "role": "REPLACE"
+      },
+      "upload": {
+        "profile": "ec2-a03-upload",
+        "role": "REPLACE"
+      },
+      "inbox": "replace-inbox",
+      "pipeline": "REPLACE"
+    },
+    {
+      "enabled": false,
+      "policy": {
+        "id": "a04-test",
+        "app": "gitprobe-lab",
+        "environment": "test",
+        "site": "a04",
+        "account": "000000000000",
+        "region": "ap-east-1",
+        "revision": 1,
+        "users": [
+          "ops.a04"
+        ],
+        "images": {
+          "ami-00000000000000000": {
+            "label": "Ubuntu 24.04 LTS",
+            "owner": "000000000000"
+          }
+        },
+        "types": [
+          "t3.micro",
+          "t3.small"
+        ],
+        "keys": [
+          "REPLACE_KEY"
+        ],
+        "networks": {
+          "vpc-00000000000000000": {
+            "label": "待配置 4",
+            "subnets": [
+              "subnet-00000000000000000"
+            ],
+            "groups": [
+              "sg-00000000000000000"
+            ]
+          }
+        },
+        "max_disk": 100
+      },
+      "query": {
+        "profile": "ec2-a04-query",
+        "role": "REPLACE"
+      },
+      "upload": {
+        "profile": "ec2-a04-upload",
+        "role": "REPLACE"
+      },
+      "inbox": "replace-inbox",
+      "pipeline": "REPLACE"
+    },
+    {
+      "enabled": false,
+      "policy": {
+        "id": "a05-test",
+        "app": "gitprobe-lab",
+        "environment": "test",
+        "site": "a05",
+        "account": "000000000000",
+        "region": "ap-east-1",
+        "revision": 1,
+        "users": [
+          "ops.a05"
+        ],
+        "images": {
+          "ami-00000000000000000": {
+            "label": "Ubuntu 24.04 LTS",
+            "owner": "000000000000"
+          }
+        },
+        "types": [
+          "t3.micro",
+          "t3.small"
+        ],
+        "keys": [
+          "REPLACE_KEY"
+        ],
+        "networks": {
+          "vpc-00000000000000000": {
+            "label": "待配置 5",
+            "subnets": [
+              "subnet-00000000000000000"
+            ],
+            "groups": [
+              "sg-00000000000000000"
+            ]
+          }
+        },
+        "max_disk": 100
+      },
+      "query": {
+        "profile": "ec2-a05-query",
+        "role": "REPLACE"
+      },
+      "upload": {
+        "profile": "ec2-a05-upload",
+        "role": "REPLACE"
+      },
+      "inbox": "replace-inbox",
+      "pipeline": "REPLACE"
+    },
+    {
+      "enabled": false,
+      "policy": {
+        "id": "a06-test",
+        "app": "gitprobe-lab",
+        "environment": "test",
+        "site": "a06",
+        "account": "000000000000",
+        "region": "ap-east-1",
+        "revision": 1,
+        "users": [
+          "ops.a06"
+        ],
+        "images": {
+          "ami-00000000000000000": {
+            "label": "Ubuntu 24.04 LTS",
+            "owner": "000000000000"
+          }
+        },
+        "types": [
+          "t3.micro",
+          "t3.small"
+        ],
+        "keys": [
+          "REPLACE_KEY"
+        ],
+        "networks": {
+          "vpc-00000000000000000": {
+            "label": "待配置 6",
+            "subnets": [
+              "subnet-00000000000000000"
+            ],
+            "groups": [
+              "sg-00000000000000000"
+            ]
+          }
+        },
+        "max_disk": 100
+      },
+      "query": {
+        "profile": "ec2-a06-query",
+        "role": "REPLACE"
+      },
+      "upload": {
+        "profile": "ec2-a06-upload",
+        "role": "REPLACE"
+      },
+      "inbox": "replace-inbox",
+      "pipeline": "REPLACE"
+    },
+    {
+      "enabled": false,
+      "policy": {
+        "id": "a07-test",
+        "app": "gitprobe-lab",
+        "environment": "test",
+        "site": "a07",
+        "account": "000000000000",
+        "region": "ap-east-1",
+        "revision": 1,
+        "users": [
+          "ops.a07"
+        ],
+        "images": {
+          "ami-00000000000000000": {
+            "label": "Ubuntu 24.04 LTS",
+            "owner": "000000000000"
+          }
+        },
+        "types": [
+          "t3.micro",
+          "t3.small"
+        ],
+        "keys": [
+          "REPLACE_KEY"
+        ],
+        "networks": {
+          "vpc-00000000000000000": {
+            "label": "待配置 7",
+            "subnets": [
+              "subnet-00000000000000000"
+            ],
+            "groups": [
+              "sg-00000000000000000"
+            ]
+          }
+        },
+        "max_disk": 100
+      },
+      "query": {
+        "profile": "ec2-a07-query",
+        "role": "REPLACE"
+      },
+      "upload": {
+        "profile": "ec2-a07-upload",
+        "role": "REPLACE"
+      },
+      "inbox": "replace-inbox",
+      "pipeline": "REPLACE"
+    }
+  ]
+}

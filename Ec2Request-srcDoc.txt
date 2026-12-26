@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitProbe · EC2 实例申请</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;background:#f4f6fa;color:#15293f;--teal:#006c66;--line:#dee5ee;--muted:#52657d}
+button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;background:white;border:1px solid #ccd8e4;border-radius:7px;padding:9px 15px;font-weight:600}
+button:hover{border-color:#088580;color:#006c66}button:disabled{opacity:.5;cursor:wait}button.primary{background:var(--teal);border-color:var(--teal);color:white}button.primary:hover{background:#005753}
+nav{background:white;border-bottom:1px solid var(--line)}nav>div,main{max-width:1240px;margin:auto;padding:0 30px}
+nav>div,.line,.title,.brand,.right,.tabs,.tag,.check{display:flex;align-items:center;gap:12px}nav>div{min-height:66px;gap:32px}
+.brand{font-size:21px;letter-spacing:-.6px;font-weight:750;gap:9px}.tabs{gap:18px;align-self:stretch}
+.tabs button{border:0;background:none;border-radius:0;border-bottom:3px solid transparent;padding:4px 2px 0;color:var(--muted)}
+.tabs button.active{color:var(--teal);border-color:var(--teal)}.right{margin-left:auto}
+.tag{font-weight:600;padding:4px 10px;border-radius:5px;color:#875107;background:#fff3d7;font-size:12px;gap:6px;display:inline-flex}
+.tag:before{content:"";height:6px;width:6px;background:currentColor;border-radius:100%}.ok{background:#e2f6ef;color:#006857}
+main{padding-bottom:44px}.title{justify-content:space-between;margin:27px 0 21px}h1,h2,p,h3{margin:0}h1{font-size:26px;letter-spacing:-.6px}
+p,small,.muted{color:var(--muted)}p{margin-top:4px}small{font-size:12px}h2{font-size:17px;display:flex;gap:10px;align-items:center;margin-bottom:18px}h2 span{font:600 12px monospace;color:#00746b;background:#e2f4f1;border-radius:5px;padding:5px 6px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 315px;gap:20px;align-items:start}
+section,aside,dialog{border:1px solid var(--line);box-shadow:0 2px 3px #0e263604;border-radius:12px;padding:22px 24px;background:white}
+section+section{margin-top:16px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px 18px}.full{grid-column:1/-1}
+label,.label{display:block;font-weight:600;font-size:13px}label small{display:block;font-weight:400;margin-top:5px;overflow-wrap:anywhere}input,select,textarea{display:block;font-weight:400;font-size:14px;border:1px solid #cbd6e1;border-radius:7px;padding:10px 11px;background:white;width:100%;margin-top:6px;height:44px;min-width:0}
+input:focus,select:focus,textarea:focus,button:focus-visible{outline:3px solid #009e8c22;border-color:#00887d}
+input[type=checkbox]{accent-color:#03736a;width:16px;height:16px;margin:0;flex:none}.check{padding:9px 12px;border:1px solid var(--line);border-radius:7px;cursor:pointer;overflow-wrap:anywhere;gap:10px}.check:has(input:checked){border-color:#28978a;background:#f0faf8}
+.check small{margin-top:0;font:12px/1.6 monospace}.check span{min-width:0}#groups{margin-top:7px;gap:9px}aside{position:sticky;top:14px}
+.summary{margin-bottom:18px}dl{margin:0;display:grid;grid-template-columns:74px minmax(0,1fr);row-gap:12px;font-size:13px}dt{color:var(--muted)}dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere}
+.note{background:#f2f7fb;padding:12px 14px;border-radius:7px;color:#425972;font-size:13px;line-height:1.8;margin-top:14px}
+aside button{width:100%;margin:18px 0 8px;padding:12px}aside small{display:block;text-align:center}.flow{border-top:1px solid var(--line);padding-top:15px;margin-top:19px}ol{padding:0;list-style:none;margin:12px 0 0}li{display:flex;gap:10px;align-items:center;margin-bottom:10px;color:var(--muted);font-size:13px}
+li b{border:1px solid #c9d3df;border-radius:50%;display:grid;place-items:center;width:21px;height:21px;font-size:11px}li:first-child b{background:#006c66;color:white;border-color:#006c66}
+.line{justify-content:space-between;flex-wrap:wrap}.link{background:none;padding:0;border:0;color:#006c66;font-size:13px}
+#login{max-width:450px;margin:8vh auto}#login p{margin-bottom:20px}#login button{width:100%;margin-top:16px}
+[hidden]{display:none!important}dialog{width:min(92vw,490px);padding:26px;color:inherit;max-height:90vh}dialog::backdrop{background:#10233e72}
+dialog .line{justify-content:flex-end;margin-top:22px}.alert{background:#fff1e9;border:1px solid #ffc8ad;border-radius:8px;color:#9f3a18;margin:16px 0;padding:12px;overflow-wrap:anywhere}
+a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .tag{margin-left:10px}details{margin-top:12px}summary{cursor:pointer;color:var(--teal)}details dl{margin:16px 0;max-width:560px}#busy{padding:30px;text-align:center}
+@media(max-width:940px){.layout{grid-template-columns:minmax(0,1fr) 270px;gap:12px}section,aside{padding:16px}main,nav>div{padding-left:14px;padding-right:14px}.grid{column-gap:11px}nav>div{gap:18px}}
+@media(max-width:790px){.layout{grid-template-columns:1fr}aside{position:static}.title{margin:18px 0}h1{font-size:23px}.right{gap:8px}nav>div{flex-wrap:wrap;gap:0 16px}.tabs{order:3;width:100%;height:43px}.brand{height:56px}}
+@media(max-width:520px){.grid{grid-template-columns:minmax(0,1fr)}section,aside{padding:15px}.title{flex-wrap:wrap}.brand{font-size:18px}.tag{font-size:11px}main{padding-bottom:18px}input,select{font-size:16px}}
+</style></head>
+<body>
+<nav><div><div class="brand"><svg width="30" height="32" viewBox="0 0 30 32" fill="none"><path d="M15 1 29 9 15 17 1 9Z" fill="#009689"/><path d="M1 13 15 21 29 13V20L15 28 1 20Z" fill="#16314a"/><path d="M15 21V28L29 20V13Z" fill="#006c66"/></svg>GitProbe</div>
+<div class="tabs" id="tabs" hidden><button id="new" class="active">申请实例</button><button id="mine">我的申请</button></div>
+<div class="right"><span id="badge" class="tag">香港 · 只读取数</span><button id="exit" class="link" hidden>退出</button></div></div></nav>
+<main>
+<div id="notice" role="alert" class="alert" hidden></div>
+<section id="login" hidden><h2>登录资源申请服务</h2><p>使用管理员签发的个人申请凭证。凭证只保留在当前页面内存中。</p>
+<form id="auth"><label>个人申请凭证<input id="token" type="password" required autocomplete="off" placeholder="请勿输入 AWS 密钥或 Gitea 令牌"></label>
+<button class="primary">进入申请页</button></form></section>
+<div id="entry" hidden>
+<div class="title"><div><h1>EC2 申请 · 取数验证</h1><p id="subtitle">选择部署目标后，系统会加载允许使用的 AWS 资源。</p></div></div>
+<section style="margin:0 0 16px">
+<div class="line"><button id="vcheck" class="primary" type="button">1　验证现有 VPC</button><span id="vstatus">等待 GetPilotVpcs</span></div>
+<div class="line" style="margin-top:12px"><button id="reload" type="button" disabled>2　读取 EC2 选项</button><span id="estatus">请先验证 VPC</span></div>
+</section>
+<div class="layout">
+<form id="request">
+<section><h2><span>01</span>申请信息</h2>
+<div class="grid">
+<label>部署目标<select id="target" required></select><small id="region"></small></label>
+<label>实例名称<input id="name" required pattern="[A-Za-z][A-Za-z0-9_\-]{1,47}" maxlength="48" placeholder="例如 order-api-01"><small>以字母开头，可使用数字、短横线和下划线</small></label>
+<label class="full">申请用途<input id="reason" placeholder="说明业务用途及预期使用周期，请勿填写密码" minlength="10" maxlength="160" required></label>
+</div></section>
+<div id="busy" hidden>正在校验目标并加载资源…</div>
+<div id="fields" hidden style="margin-top:16px">
+<section><h2><span>02</span>镜像与规格</h2>
+<div class="grid"><label>操作系统与镜像<select id="image" required></select><small id="ami"></small></label>
+<label>实例类型<select id="type" required></select><small id="spec"></small></label>
+<label class="full">登录密钥对<select id="key" required></select><small id="finger"></small></label></div></section>
+<section><h2><span>03</span>网络与安全</h2>
+<div class="grid"><label>虚拟私有云 VPC<select id="vpc" required></select><small id="vpcid"></small></label>
+<label>子网<select id="subnet" required></select><small id="subid"></small></label>
+<div class="full"><div class="label">已有安全组　<small>可多选，最多 5 个</small></div><div class="grid" id="groups"></div></div></div>
+</section>
+<section><h2><span>04</span>系统盘</h2><div class="grid"><label>容量（GiB）<input id="disk" type="number" required step="1"><small id="limit"></small></label><div><div class="label">卷配置</div><div class="note" style="margin-top:6px">gp3　·　加密　·　随实例终止删除</div></div></div></section>
+</div></form>
+<aside><h2>配置摘要</h2><div id="summary" class="summary"></div>
+<div class="note">仅分配私有 IPv4 地址，强制使用 IMDSv2。实例和加密系统盘按实际使用计费。</div>
+<button id="review" class="primary" form="request" disabled>核对申请　→</button>
+<small id="hint">提交后进入审批流程</small>
+<div class="flow"><strong>审批与交付</strong><ol><li><b>1</b>填写申请并校验资源</li><li><b>2</b>Gitea 合并审核</li><li><b>3</b>生成 Terraform 计划</li><li><b>4</b>AWS 人工审批</li><li><b>5</b>执行计划并回填结果</li></ol></div>
+</aside></div></div>
+<div id="history" hidden><div class="title"><div><h1>我的申请</h1><p id="histHint">仅展示本人有权限查看的最近 100 条申请。</p></div><button id="refresh">↻　刷新状态</button></div><article id="items"></article></div>
+</main>
+<dialog id="dialog"><h2>核对 EC2 申请</h2><div id="details"></div><div id="warning" class="note"></div><div class="alert" id="error" role="alert" hidden></div><div class="line"><button id="cancel">返回修改</button><button class="primary" id="send">确认提交</button></div></dialog>
+<script>
+const DEMO=false;
+const stages={};
+const $=id=>document.getElementById(id), txt=(id,v)=>$(id).textContent=v,show=(id,v)=>$(id).hidden=!v;
+const val=id=>$(id).value,el=(t,s)=>{const n=document.createElement(t);n.textContent=s;return n};
+let inv=null,targets=[],locked=false,waiting=null,pilot=null;
+function warn(e){show("notice",!!e);txt("notice",e?e.message:"")}
+function fill(id,list,label,keep=false){
+ let was=val(id);$(id).replaceChildren(...list.map(x=>new Option(label(x),x.id)));
+ if(!list.length)$(id).append(new Option("无匹配选项",""));
+ if(keep&&list.some(x=>x.id===was))$(id).value=was;
+}
+const selected=(xs,k)=>xs.find(i=>i.id===val(k));
+const image=()=>selected(inv.images,"image"),network=()=>selected(inv.networks,"vpc"),subnet=()=>selected(network().subnets,"subnet"),spec=()=>selected(inv.types,"type");
+function draw(node,rows){
+ let dl=el("dl","");for(let [k,v] of rows)dl.append(el("dt",k),el("dd",v||"—"));node.replaceChildren(dl)
+}
+function summary(){
+ if(!inv)return;
+ let t=selected(targets,"target"),s=spec();
+ txt("spec",s?s.cpu+" vCPU　·　"+s.memory+" GiB 内存":"请调整镜像或子网");
+ txt("finger","指纹　"+selected(inv.keys,"key").fingerprint);
+ draw($("summary"),[["目标",t.app+" / "+t.environment],["区域",t.region],["实例",val("name")||"未命名"],["镜像",image().label],["规格",val("type")],["可用区",subnet().zone],["系统盘",(val("disk")||"—")+" GiB · gp3"],["数量","1 台"]]);
+}
+function compatible(){
+ txt("ami",image().id);txt("subid",subnet().id+"　"+subnet().cidr);
+ fill("type",inv.types.filter(x=>x.arch.includes(image().arch)&&x.zones.includes(subnet().zone)),x=>x.id+" · "+x.cpu+" vCPU / "+x.memory+" GiB",true);
+ let disk=$("disk");disk.min=image().minimum;disk.max=inv.max_disk;if(!disk.value||+disk.value<+disk.min)disk.value=Math.min(+disk.max,Math.max(20,+disk.min));
+ txt("limit",disk.min+" – "+disk.max+" GiB");summary();
+}
+function net(){
+ let n=network();txt("vpcid",n.id);fill("subnet",n.subnets,s=>(s.label||s.cidr)+" · "+s.zone);
+ $("groups").replaceChildren(...n.groups.map(g=>{
+  let l=el("label",""),box=el("input",""),name=el("span",g.label);name.append(el("small",g.id));box.type="checkbox";box.value=g.id;l.className="check";l.append(box,name);return l
+ }));compatible()
+}
+function details(node,b){
+ let d=b.params;
+ draw(node,[["目标",b.target],["名称",d.name],["AMI",d.image],["实例类型",d.type],["密钥对",d.key],["VPC",d.vpc],["子网",d.subnet],["安全组",d.groups.join("、")],["系统盘",d.disk+" GiB · gp3 加密"],["用途",d.reason]]);
+}
+function value(){
+ return {target:val("target"),params:{name:val("name").trim(),reason:val("reason").trim(),image:val("image"),type:val("type"),key:val("key"),vpc:val("vpc"),subnet:val("subnet"),disk:+val("disk"),groups:Array.from(document.querySelectorAll("#groups input:checked"),x=>x.value),snapshot:inv.snapshot}}
+}
+function clearData(){
+ inv=null;show("fields",false);$("review").disabled=true;$("summary").replaceChildren();
+ for(const id of ["image","key","type","groups","vpc","subnet"])$(id).replaceChildren()
+}
+function finish(){
+ clearTimeout(waiting?.timeout);waiting=null;$("vcheck").disabled=false;$("reload").disabled=!pilot;
+}
+function check(kind){
+ if(waiting)return;
+ clearData();warn();if(kind==="vpcs"){pilot=null;txt("vstatus","正在读取香港 VPC…")}
+ txt("estatus",kind==="options"?"正在查询正式 AWS 选项…":"请先验证 VPC");
+ $("vcheck").disabled=true;$("reload").disabled=true;
+ const id=Array.from(crypto.getRandomValues(new Uint8Array(8)),x=>x.toString(16).padStart(2,"0")).join("");
+ const timeout=setTimeout(()=>{finish();txt(kind==="vpcs"?"vstatus":"estatus","没有收到返回");warn(Error("请检查 Appsmith 查询名称、onMessageReceived 事件和 API 运行结果。"))},65000);
+ waiting={id,kind,timeout};window.parent.postMessage({channel:"gitprobe-ro-06",kind,id},"*")
+}
+window.addEventListener("message",e=>{
+ const r=e.data;
+ if(e.source!==window.parent||!waiting||r?.channel!=="gitprobe-ro-result"||r.id!==waiting.id||r.kind!==waiting.kind)return;
+ const kind=waiting.kind;
+ try{
+  if(!r.ok)throw Error("请在 Appsmith 中运行 "+(kind==="vpcs"?"GetPilotVpcs":"GetEc2Options")+" 查看响应状态和权限。");
+  const data=r.payload;
+  if(kind==="vpcs"){
+   if(!Array.isArray(data)||data.length!==1||!/^vpc-[0-9a-f]+$/.test(data[0].value)||!/^\d{12}$/.test(data[0].account)||data[0].region!=="ap-east-1"||!data[0].name||!data[0].cidr)throw Error("05 返回的账号、区域或实验 VPC 与项目记录不一致。");
+   pilot=data[0];txt("vstatus","已验证 · "+pilot.value+" · "+pilot.cidr);txt("estatus","可读取已批准的资源选项")
+  }else{
+   const t=data.target,opts=data.options;
+   if(t.account!==pilot.account||t.region!==pilot.region||t.id!=="hk-test"||opts.networks.length!==1||opts.networks[0].id!==pilot.value)throw Error("06 目标与 05 实验 VPC 不一致，已阻止加载。");
+   targets=[t];fill("target",targets,x=>x.app+" / "+x.environment+" / "+x.site.toUpperCase());txt("region",t.region+" · "+t.account);
+   inv=opts;fill("image",inv.images,x=>x.label+" · "+x.arch);fill("vpc",inv.networks,x=>x.label);fill("key",inv.keys,x=>x.id);
+   $("disk").value="";net();show("fields",true);$("review").disabled=false;
+   txt("estatus","已加载 · "+inv.images.length+" 个镜像 / "+inv.types.length+" 个规格 / "+inv.networks[0].subnets.length+" 个子网")
+  }
+ }catch(err){clearData();txt(kind==="vpcs"?"vstatus":"estatus","核验失败");warn(err)}
+ finally{finish()}
+});
+$("vcheck").onclick=()=>check("vpcs");$("reload").onclick=()=>check("options");
+$("request").onsubmit=e=>{
+ e.preventDefault();if(!inv)return;
+ const d=value();if(!d.params.type||!d.params.groups.length||d.params.groups.length>5||d.params.reason.length<10)return warn(Error("请填写至少 10 个字的用途并选择匹配规格及 1–5 个安全组。"));
+ warn();details($("details"),d);$("dialog").showModal()
+};
+$("cancel").onclick=()=>$("dialog").close();
+$("vpc").onchange=net;$("image").onchange=compatible;$("subnet").onchange=compatible;
+$("request").oninput=e=>{if(e.target.tagName!=="SELECT")summary()};$("type").onchange=summary;$("key").onchange=summary;
+show("entry",true);txt("badge","香港 · 只读取数");txt("subtitle","验证现有 VPC 后，从 AWS 加载本次申请允许使用的选项。");
+txt("hint","当前仅核对参数，不会提交 PR");txt("warning","取数验证完成。当前页面没有写入权限，正式入口启用后需重新填写申请。");
+txt("review","核对参数");txt("cancel","返回表单");$("send").remove();
+$("target").add(new Option("等待香港目标返回",""));$("target").disabled=true;
+
+</script></body></html>

@@ -1,0 +1,66 @@
+const {chromium}=require("playwright"),assert=require("node:assert/strict"),fs=require("fs");
+(async()=>{
+const browser=await chromium.launch({headless:true,...(process.env.CHROME?{executablePath:process.env.CHROME}:{})});
+try{
+const page=await browser.newPage({viewport:{width:1250,height:970}}), errors=[];
+page.setDefaultTimeout(4500);
+page.on("pageerror",e=>errors.push(String(e)));
+const source=JSON.parse(fs.readFileSync("Appsmith-EC2-Demo.json","utf8")).pageList[0].unpublishedPage.layouts[0].dsl.children[0].srcDoc;
+await page.route("**/*",route=>route.fulfill({contentType:"text/html",body:'<style>body{margin:0}iframe{border:0;width:100%;height:100vh}</style><iframe sandbox="allow-forms allow-modals allow-scripts"></iframe>'}));
+await page.goto("https://test.invalid/");
+await page.evaluate(s=>document.querySelector("iframe").srcdoc=s,source);
+const f=page.frameLocator("iframe"), l=x=>f.locator("#"+x);
+await l("fields").waitFor({state:"visible"});
+if(process.env.PREVIEW){await page.setViewportSize({width:1250,height:1305});await page.screenshot({path:process.env.PREVIEW})}
+await l("image").selectOption("ami-demo-al2023");
+assert.equal(await l("type").inputValue(),"t4g.small");
+await l("image").selectOption("ami-demo-data");
+assert.equal(await l("disk").inputValue(),"40");
+await l("subnet").selectOption({index:1});
+assert.equal(await l("type").locator("option").count(),1);
+await f.locator("#groups input").first().check();
+await l("vpc").selectOption({index:1});
+assert.equal(await f.locator("#groups input:checked").count(),0);
+await l("target").selectOption("sg-dev");
+assert.equal(await l("key").inputValue(),"sg-ops-demo");
+await l("name").fill("order-api-01");await l("reason").fill("联调订单模块接口，计划使用三天");
+await l("review").click();await l("notice").waitFor({state:"visible"});
+await f.locator("#groups input").first().check();
+await l("review").click();await l("dialog").waitFor({state:"visible"});await l("send").click();
+for(let i=0;i<4;i++)await f.getByText("演示下一步",{exact:false}).click();
+assert.match(await l("items").textContent(),/192.0.2.10/);
+await page.setViewportSize({width:390,height:820});await l("new").click();
+assert(await f.locator("body").evaluate(n=>n.scrollWidth<=n.clientWidth));
+assert.deepEqual(errors,[]);console.log("OK: sandboxed iframe, linked fields, cross-target reset, validation, approval demo, mobile");
+const live=await browser.newPage();
+live.setDefaultTimeout(4000);
+live.on("pageerror",e=>errors.push(String(e)));
+const host="https://ec2.example.invalid/";
+const app=JSON.parse(fs.readFileSync("Appsmith-EC2.json","utf8"));
+assert.equal(app.pageList[0].unpublishedPage.layouts[0].dsl.children[0].source,"");
+const credential="X".repeat(43);
+let submitted=null,calls=[];
+await live.route("**/*",async route=>{
+ const req=route.request();
+ if(req.url()===host)return route.fulfill({contentType:"text/html",body:fs.readFileSync("form.html","utf8")});
+ const endpoint=req.url().split("/api/v2/")[1];
+ calls.push([req.method(),endpoint,req.headers()["authorization"]]);
+ if(req.headers()["authorization"]!=="Bearer "+credential)return route.fulfill({status:401,json:{detail:"凭证无效"}});
+ let payload={};
+ if(endpoint==="targets")payload={user:"ops.hk",targets:[{id:"hk-test",app:"test",region:"ap-east-1",environment:"test",site:"hk"}]};
+ if(endpoint==="options/hk-test")payload={images:[{id:"ami-demo",arch:"arm64",minimum:10,label:"Test Linux"}],types:[{id:"t4g.micro",cpu:2,memory:1,arch:["arm64"],zones:["ap-east-1a"]}],keys:[{id:"test",fingerprint:"mock"}],networks:[{id:"test",label:"Test",groups:[{id:"sg-test",label:"ops"}],subnets:[{id:"subnet-test",zone:"ap-east-1a",label:"subnet",cidr:"10.0.0.0/24"}]}],max_disk:80,snapshot:"test"};
+ if(endpoint==="requests"){
+  if(req.method()==="POST"){submitted={...req.postDataJSON(),id:req.headers()["idempotency-key"],stage:"review",pr:12,url:"https://git.example.invalid/pulls/12",created:1700000000};payload={id:submitted.id}}
+  else payload=[submitted]
+ }
+ return route.fulfill({json:payload});
+});
+await live.goto(host);await live.fill("#token",credential);await live.click("#auth button");
+await live.fill("#name","test-order");await live.fill("#reason","演示申请和审核流程不会连接云服务");await live.check("#groups input");
+await live.click("#review");await live.click("#send");await live.locator("#items a").waitFor();
+assert.match(submitted.id,/^[a-f0-9]{32}$/);
+assert.equal(submitted.params.type,"t4g.micro");assert(!JSON.stringify(submitted).includes(credential));
+assert.deepEqual(calls.map(x=>x.slice(0,2)),[["GET","targets"],["GET","options/hk-test"],["POST","preview"],["POST","requests"],["GET","requests"]]);
+assert.deepEqual(errors,[]);console.log("OK: live form with intercepted API, personal login, preview, idempotent POST, PR link");
+}finally{await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});
