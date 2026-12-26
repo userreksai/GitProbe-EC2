@@ -11,7 +11,8 @@ def build():
 </section>""")
     html=html.replace('离线演示','香港 · 只读取数').replace('申请 EC2 实例','EC2 申请 · 取数验证')
     js=(HERE/"hk-frame.js").read_text(encoding="utf8")
-    js=js[:js.index('function clearData')] + src[src.index('function fill('):src.index('async function load(')] + src[src.index('function details('):src.index('$("request").onsubmit=')] + js[js.index('function clearData'):]
+    html=html.replace('登录密钥对<select id="key" required>', '登录密钥对（取数时可不选）<select id="key">')
+    js=js[:js.index('function clearData')] + src[src.index('function fill('):src.index('function summary(')] + src[src.index('function details('):src.index('$("request").onsubmit=')] + js[js.index('function clearData'):]
     html+='<script>\n'+js+'\n</script></body></html>'
     assert "{{" not in html and 'fetch(' not in html and 'id="vcheck"' in html and 'mock(' not in html
     app,_=make("https://localhost/")

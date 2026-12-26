@@ -19,6 +19,13 @@ class HostConfig(unittest.TestCase):
             self.assertIn('198.51.100.0/24',(d/"hk06.sh").read_text(encoding="utf8"))
             self.assertEqual(json.loads((d/"catalog.example.json").read_bytes())["targets"][0]["policy"]["account"],"123456789012")
             self.assertEqual(len(json.loads((d/"06-query-extra.json").read_bytes())["Statement"][0]["Action"]),6)
+            grant=json.loads((d/"05-06-query-read.json").read_bytes())["Statement"][0]
+            self.assertEqual(grant["Effect"],"Allow")
+            self.assertEqual(grant["Condition"]["StringEquals"],{
+                "aws:RequestedRegion":"ap-east-1","aws:PrincipalAccount":"123456789012"})
+            self.assertEqual(set(grant["Action"]),{"ec2:DescribeVpcs","ec2:DescribeSubnets",
+                "ec2:DescribeSecurityGroups","ec2:DescribeKeyPairs","ec2:DescribeInstanceTypes",
+                "ec2:DescribeInstanceTypeOfferings","ec2:DescribeImages"})
             config.write_text(config.read_text().replace("DemoQuery","WrongRole"))
             self.assertRaises(ValueError,read_baseline,api,config)
 

@@ -6,6 +6,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from fastapi import FastAPI, Request, Response, HTTPException
 from policy import require, Denied, inventory, check_policy, digest, matches
+from live_options import read_options
 
 ACCOUNT="111122223333"
 REGION="ap-east-1"
@@ -39,6 +40,40 @@ def vpc(ec2):
     require(len(ok)==1,"没有唯一匹配的香港实验 VPC，请复核 05")
     return ok[0]["VpcId"]
 
+def report_aws_error(exc,operation=None):
+    """Only report known categories. AWS messages can contain identity and session data."""
+    err=exc.response.get("Error",{})
+    code=err.get("Code","Unknown")
+    op=operation or exc.operation_name
+    if not matches(r"[A-Za-z0-9_.-]{1,80}",code):
+        code="Unknown"
+    if not matches(r"[A-Za-z0-9]{1,64}",op):
+        op="Unknown"
+    label=("ec2:" if op.startswith("Describe") else "sts:" if op=="GetCallerIdentity" else "")+op
+    log("FAIL",label,code)
+    if code not in ("UnauthorizedOperation","Client.UnauthorizedOperation","AccessDenied","AccessDeniedException"):
+        return
+    msg=str(err.get("Message","")).lower()
+    for marker,category in (("service control policy","SCP"),("permissions boundary","PermissionsBoundary"),
+                            ("session policy","SessionPolicy"),("vpc endpoint policy","EndpointPolicy"),
+                            ("identity-based policy","IdentityPolicy")):
+        if marker in msg:
+            log("AWS policy hint:",category)
+            break
+    if "explicit deny" in msg:
+        log("AWS explicit deny。请管理员核对拒绝规则，添加 Allow 不能覆盖显式拒绝。")
+    if op=="DescribeVpcs":
+        log("05 查询被拒绝。请核对查询角色的 ec2:DescribeVpcs、区域条件和会话限制。")
+        log("六项增量不含此权限。完整七项只读策略可用 sudo cat /var/lib/gitprobe-hk06/05-06-query-read.json 查看。")
+    elif op.startswith("Describe"):
+        log("06 增量权限参考 sudo cat /var/lib/gitprobe-hk06/06-query-extra.json")
+
+def diagnose():
+    ec2=connect()
+    log("OK sts:GetCallerIdentity，实际账号和角色与 05 一致。")
+    vpc(ec2)
+    log("OK ec2:DescribeVpcs，匹配到唯一实验 VPC。")
+
 def discover(ec2):
     vid=vpc(ec2)
     log("OK STS / DescribeVpcs",REGION,NAME,vid,CIDR)
@@ -65,9 +100,9 @@ def discover(ec2):
                 log("只显示前 60 个")
         except ClientError as e:
             failed.append(name)
-            log("FAIL ec2:"+name,e.response["Error"]["Code"])
-    require(not failed,"请按失败的 API 核对权限及区域")
-    log("以上只列候选，最终选项还要经过管理员批准与策略校验。")
+            report_aws_error(e,name)
+    require(not failed,"请按失败的 API 核对错误码、权限和区域")
+    log("以上是原实验 VPC 的权限检查样例。06 将实时读取香港账号内所有可用 VPC，无需填写资源 ID。")
 
 def prepare(ec2):
     vid=vpc(ec2)
@@ -111,7 +146,10 @@ def options(request:Request,response:Response):
         raise HTTPException(400,"No query parameters")
     response.headers["Cache-Control"]="no-store"
     try:
-        return resolve(connect(),json.loads((HERE/"catalog.json").read_text(encoding="utf-8-sig")))
+        ec2=connect()
+        if os.environ.get("GP_OPTIONS_SCOPE")=="account-readonly":
+            return read_options(ec2,ACCOUNT,REGION,vpc(ec2))
+        return resolve(ec2,json.loads((HERE/"catalog.json").read_text(encoding="utf-8-sig")))
     except Denied as exc:
         raise HTTPException(409,str(exc)) from None
     except Exception as exc:
@@ -120,12 +158,16 @@ def options(request:Request,response:Response):
 
 if __name__=="__main__":
     try:
-        if sys.argv[1]=="discover": discover(connect())
+        if sys.argv[1]=="diagnose": diagnose()
+        elif sys.argv[1]=="discover": discover(connect())
         elif sys.argv[1]=="prepare": prepare(connect())
-        else: raise Denied("discover / prepare")
+        else: raise Denied("diagnose / discover / prepare")
+    except (KeyboardInterrupt,EOFError):
+        sys.exit("已取消，未提交任何 AWS 变更")
     except Denied as e:
         sys.exit("STOP "+str(e))
     except ClientError as e:
-        sys.exit("STOP "+e.operation_name+" "+e.response["Error"]["Code"])
+        report_aws_error(e)
+        sys.exit(1)
     except Exception as e:
         sys.exit("STOP "+type(e).__name__+" 请核查 04 查询证书、05 测试、区域、权限及输入。")

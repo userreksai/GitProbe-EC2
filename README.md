@@ -12,10 +12,15 @@ cd GitProbe-EC2
 sudo bash deploy.sh
 ```
 
-脚本先在本机解析 05 的固定目标配置，与 04 的 query profile 角色核对。然后从 Appsmith 网络检查原 VPC API、STS 及 EC2 只读权限。全部通过后，按提示选择已批准的 Ubuntu 24.04 x86_64 镜像、现有 KeyName、私有子网 ID、安全组 ID 和申请人标识。只输入名称或 ID，切勿输入私钥。成功标志为 `06 OPTIONS OK`。新服务 gitprobe-options-hk 只监听 Docker 网关的 9184。没有新增 AWS 写权限，未部署 AWS 资源。
+脚本匹配 04、05 的查询角色，从 Appsmith 网络验证原 VPC API、STS 及 EC2 只读权限，然后直接安装。无需输入镜像、KeyName、子网 ID、安全组 ID 或申请人。成功标志为 `06 OPTIONS OK`。新服务 gitprobe-options-hk 只监听 Docker 网关的 9184，不授予 AWS 写权限，不创建 EC2。`deploy.sh check` 显示的是实验 VPC 的权限抽样，界面实际数据来自 9184。
+
+若之前在输入子网时按了 Ctrl+C，在 /opt/GitProbe-EC2 执行 `sudo git pull --ff-only && sudo bash deploy.sh`。不需要重新克隆。已安装的旧 06 保留原设置，重复执行只复测，不自动扩大原服务的可见范围。
+
+**只读范围**　新安装的 06 用专用 API Key 从当前账号香港区域动态查询账号自有的全部可用 VPC、关联子网与安全组、已有密钥对名称和指纹、按可用区过滤的 Linux 规格。镜像取受支持的 Ubuntu 22.04 / 24.04、Amazon Linux 2023 近期发行版和符合条件的自有私有镜像。界面优先显示 05 实验 VPC。只给有权查看账号资源的成员共享本应用。此阶段的候选不代表生产部署授权。
 
 | 操作 | 命令 |
 | --- | --- |
+| 只核对实际 AWS 身份及 VPC 读取权限 | `sudo bash deploy.sh diagnose` |
 | 只检查环境、权限和候选项 | `sudo bash deploy.sh check` |
 | 安装，或在已经安装时复测 | `sudo bash deploy.sh` |
 | 只复测已安装服务 | `sudo bash deploy.sh test` |
@@ -23,8 +28,12 @@ sudo bash deploy.sh
 | 查看 06 日志 | `sudo journalctl -u gitprobe-options-hk -n 40 --no-pager` |
 
 - 若 05 未运行，先检查 `sudo systemctl status gitprobe-api`。05 配置需包含 account、role、region、name、cidr 五个字符串常量。原角色必须有 DescribeVpcs。
-- 若出现 UnauthorizedOperation，在本机查看 `sudo cat /var/lib/gitprobe-hk06/06-query-extra.json`。由该账号 IAM 管理员审核，按缺少的动作给现有查询角色附加相应只读权限，再运行 `sudo bash deploy.sh`。仓库中的 example 文件只含示例值。
-- 若提示 0 条，检查账号、区域、可用区和 VPC 实际资源。空 VPC 需要先由网络管理员配置已批准的私有子网及安全组。可选的 optional-private-network.yaml 仅供独立审核，默认没有 SSH 入站。
+- 05 返回 503 时，脚本会以 gitquery 身份独立核对 STS 及 DescribeVpcs，并中止本次安装。也可手动运行 `sudo bash deploy.sh diagnose`。此操作不修改 AWS 授权。
+- 若出现 `FAIL ec2:DescribeVpcs UnauthorizedOperation`，进入 IAM → 角色 → 查询角色 → 权限，核对原 DescribeHongKongVpcs 策略及区域、账号条件。在原 VPC 授权缺失且已批准整个取数范围时，可用 `sudo cat /var/lib/gitprobe-hk06/05-06-query-read.json` 查看完整七项只读策略，作为独立内联策略提交管理员审核。不要覆盖既有策略。只需要恢复 05 时，仅补 ec2:DescribeVpcs。
+- 如果原策略已允许当前操作，检查权限边界、Roles Anywhere Profile 会话限制、组织 SCP 和显式拒绝。诊断仅在 AWS 返回可识别的提示时标注策略类型，不打印原始错误全文。
+- 05 成功且只有 06 取数动作缺少授权时，使用 `sudo cat /var/lib/gitprobe-hk06/06-query-extra.json` 查看六项增量。这份增量不含 DescribeVpcs。两份策略按实际情况选用，均由首次运行生成。不要直接使用仓库中的示例账号。修改后先运行 `sudo bash deploy.sh check`，成功再运行 `sudo bash deploy.sh`。
+- 若显示 0 个子网，仍可查看其他资源或切换 VPC。要在空 VPC 实际启动实例时，由网络管理员先在 VPC → 子网 → 创建子网中选择该 VPC、支持目标规格的可用区和未占用的网段，核对路由、地址分配设置和安全组。也可独立审核 optional-private-network.yaml 创建隔离测试网络，默认没有 SSH 入站。
+- 读取选项不需要密钥对。SSH 登录时在申请页选择持有匹配私钥的 KeyName，保留名称中的 .pem 后缀。若没有合适的密钥对，在 EC2 → 网络与安全 → 密钥对 → 创建密钥对中选择名称、类型和格式，只在受控终端保存下载的私钥。勿上传到平台。只读角色不应拥有创建密钥对的权限。
 - 服务器私有配置在 `/var/lib/gitprobe-hk06/`，只读服务目录为 `/opt/gitprobe-options-hk`。部署入口是 `deploy.sh`。不要直接运行仓库中带示例值的 hk06.sh。
 - 重复执行不升级、不覆盖已部署的服务。若更换主机配置或调整目录，请先备份并独立复核。禁止将生成文件、凭证或真实工单提交到这个公开仓库。
 
@@ -37,14 +46,14 @@ sudo bash deploy.sh
 | GetPilotVpcs | GET http://实际网关:9181/api/v1/vpcs | /etc/gitprobe-api/api.key |
 | GetEc2Options | GET http://实际网关:9184/api/v1/ec2/options | /etc/gitprobe-options-hk/api.key |
 
-单独 Run 两个查询。关闭自动运行，保持参数和请求体为空。组件名保持 Ec2Request。将 02-onMessageReceived.txt 粘贴到 onMessageReceived 的 JS 编辑框，在 Preview 下先验证 VPC，再读取 EC2 选项。只有 05 就绪时先使用 01-onMessageReceived.txt。此页仅核对参数。离线演示文件以 Demo 或 Preview 命名，不会请求 AWS。
+单独 Run 两个查询。关闭自动运行，保持参数和请求体为空，建议超时 60 秒。组件名保持 Ec2Request。将 02-onMessageReceived.txt 粘贴到 onMessageReceived 的 JS 编辑框，在 Preview 下先验证 VPC，再读取 EC2 选项。只有 05 就绪时先使用 01-onMessageReceived.txt。旧页面只接受一个 VPC，请在原组件更新最新 Ec2Request-srcDoc.txt，URL 保持为空。此页仅核对参数。离线演示文件以 Demo 或 Preview 命名，不会请求 AWS。
 
 ## 正式申请链路
 
 正式申请是单独的部署阶段。以下步骤会涉及私有凭据、受控基础设施和费用，默认命令不会执行这些操作。
 
 1. 准备独立私有 Gitea 仓库，初始化 main 并配置保护分支与独立审批人。写机器人可建分支及 PR，只读机器人用于重新核对已合并内容。禁止机器人直接推送或合并到 main。
-2. 准备 Appsmith、Gitea 和申请服务三个受信任的 HTTPS 地址。参考 nginx.example.conf。首次运行 `sudo bash install.sh`，输入写和读令牌。将已核对的 hk-catalog.json 用于首次初始化 /etc/gitprobe-ec2/catalog.json，填入实际 appsmith、gitea、repo 和 bot。用 `sudo python3 git-read-check.py` 检查仓库访问。不要覆盖已绑定的其他目标。
+2. 准备 Appsmith、Gitea 和申请服务三个受信任的 HTTPS 地址。参考 nginx.example.conf。首次运行 `sudo bash install.sh`，输入写和读令牌。只读安装不会生成正式部署白名单。正式上线前，管理员单独审核 /etc/gitprobe-ec2/catalog.json 的目标、人员、AMI、规格、网络、已获准的 SSH 密钥对及容量上限，填入实际 appsmith、gitea、repo 和 bot。用 `sudo python3 git-read-check.py` 检查仓库访问。不要覆盖已绑定的其他目标。
 3. 在非公开目录用 stack.py 和实际目录生成本账号模板。核对区域、QueryAnchorId、UploadAnchorId 和两张客户端证书对应的 QueryCN、UploadCN。通过本账号 CloudFormation 管理员部署，保持 EnableApply=false。只给独立审批人授权 ReviewActionArn 对应的 PutApprovalResult。
 4. 安全传输堆栈输出数组，使用 admin.py bind 配置目标，执行 preflight.py 后再启动 gitprobe-ec2-upload 和 gitprobe-ec2。仅向 Gitea 开放 /internal/gitea，使用独立的 Webhook Secret，事件为 Pull Request。上传服务只在回环地址运行。
 5. 用 admin.py issue 给获准申请人签发个人凭证。执行 `python3 appsmith.py https://实际申请服务域名/` 生成正式 Iframe 导入文件。正式页面按个人权限获取选项、提交申请、查看 PR 和执行状态。不要把管理员取数页的事件代码带到正式页面。

@@ -39,7 +39,7 @@ def read_baseline(api, config):
 def render(v, dest):
     swaps = {"111122223333":v["account"], "example-query-role":v["role"],
              "example-pilot-vpc":v["name"],"192.0.2.0/24":v["cidr"]}
-    for name in ["hk06.py","hk06.sh","policy.py","catalog.example.json","06-query-extra.example.json"]:
+    for name in ["hk06.py","hk06.sh","policy.py","live_options.py","catalog.example.json","06-query-extra.example.json"]:
         text = (SOURCE/name).read_text(encoding="utf8")
         if name != "policy.py":
             text = re.sub("|".join(re.escape(s) for s in swaps),lambda m:swaps[m[0]],text)
@@ -50,6 +50,17 @@ def render(v, dest):
             raise ValueError("unexpected symlink")
         path.write_bytes(text.encode("utf8"))
         path.chmod(0o600)
+    # Preserve the six-action delta. Offer a separate complete role policy
+    # for hosts where the original 05 grant is missing.
+    policy = json.loads((dest/"06-query-extra.json").read_bytes())
+    grant = policy["Statement"][0]
+    grant["Sid"] = "GitProbeHKReadVpcAndLaunchOptions"
+    grant["Action"].insert(0,"ec2:DescribeVpcs")
+    combined = dest/"05-06-query-read.json"
+    if combined.is_symlink():
+        raise ValueError("unexpected symlink")
+    combined.write_text(json.dumps(policy,indent=2)+"\n",encoding="utf8")
+    combined.chmod(0o600)
     local = dest/"hk-catalog.json"
     if local.exists():
         p = json.loads(local.read_text(encoding="utf8"))["targets"][0]["policy"]
