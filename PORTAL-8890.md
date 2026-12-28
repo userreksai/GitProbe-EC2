@@ -42,11 +42,24 @@ cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --check
 
 ## 3. 切换与核对
 
+在维护窗口执行一次。推荐让服务器的 systemd 在后台执行，终端只用来查看日志。
+
 ```bash
-cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --switch
+cd /opt/GitProbe-EC2 && \
+sudo systemd-run --unit=gitprobe-entry-switch --collect \
+  --property=WorkingDirectory=/opt/GitProbe-EC2 \
+  /usr/bin/python3 -u -B /opt/GitProbe-EC2/switch_portal.py --switch
 ```
 
-不要额外执行 setup_session.py --install。工具重新预检，备份 compose.yaml、catalog.json、api.py 和 form.html 到 /var/backups/gitprobe-entry-8890/entry-*，随后只改 Compose 的端口映射，启动服务器内转发容器，等待 Appsmith 就绪（最长 300 秒），更新 FastAPI 的会话校验端口和正式表单，重启 9182。保留备份目录，运行中的容器通过它加载 front.conf。若切换过程中命令失败或本机健康检查失败，会尝试恢复原配置。如果服务器断电或进程被强制终止，需用第 5 节的回滚命令。
+出现 Running as unit 后查看本次操作时间对应的日志。按 Ctrl+C 只会退出下面的日志查看命令。若之前直接在前台运行了 Python 切换脚本，按 Ctrl+C 会触发回滚。
+
+```bash
+sudo journalctl -fu gitprobe-entry-switch.service -n 30 -o cat
+```
+
+不要额外执行 setup_session.py --install。工具重新预检，备份 compose.yaml、catalog.json、api.py 和 form.html 到 /var/backups/gitprobe-entry-8890/entry-*，随后只改 Compose 的端口映射，启动服务器内转发容器，等待 Appsmith 就绪，更新 FastAPI 的会话校验端口和正式表单，重启 9182。保留备份目录，运行中的容器通过它加载 front.conf。若切换过程中命令失败或本机健康检查失败，会尝试恢复原配置。如果服务器断电或进程被强制终止，先执行 --status，核对状态再按第 5 节处理。
+
+容器显示 Started 后，内部服务可能仍在启动。切换和回滚各自最多等待 Appsmith 启动约 900 秒，等待中大约每 15 秒报告一次进度和最近的 HTTP 结果。此时可能短暂收到 HTTP 502。等待同一次操作打印“OK 已验证 8890”并结束后再运行以下命令。若提示操作正在运行，继续看日志，不要重复启动。
 
 ```bash
 cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --status
@@ -61,6 +74,20 @@ cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --status
 通过 Preview 确认自动识别自己的 Appsmith 登录邮箱，目标 hk-test，授权选项加载成功。点“核对申请”后点“返回修改”。通过后再 Deploy。确认提交会真实写入 Gitea、合并后投递 AWS，可能产生费用。切换不会打开 AWS EnableApply，不会替你审批。
 
 ## 5. 回滚
+
+### 回滚已经还原文件但健康检查超时
+
+如果旧版本提示 8890 健康检查超时，后来 Appsmith 已恢复直连 8890，9182 正常，且无前置容器，先执行下列命令。无需重启或手工删除 active。
+
+```bash
+cd /opt/GitProbe-EC2 && sudo git pull --ff-only && \
+sudo python3 -B switch_portal.py --finish-rollback && \
+sudo python3 -B switch_portal.py --status
+```
+
+核对四个文件和原备份完全一致、入口容器不存在、Appsmith 映射及健康接口正常、9182 健康接口与原表单正常后，仅清除切换记录，保留备份。若失败，保留原记录并检查 STOP 的具体原因。核验通过后，原计划未改动可在下一个维护窗口从第 3 节重试。
+
+### 正式入口需要恢复原配置
 
 在当前服务器终端执行，前提是尚未另行修改这四个文件。
 

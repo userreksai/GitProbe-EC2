@@ -39,8 +39,9 @@ class Portal(unittest.TestCase):
         self.routes=self.enterContext(patch.object(sw,"check_routes"))
         self.real_remove=sw.remove_own
         self.remove=self.enterContext(patch.object(sw,"remove_own"))
+        self.real_wait=sw.wait_health
         self.health=self.enterContext(patch.object(sw,"wait_health"))
-        self.enterContext(patch.object(sw.up,"verify"))
+        self.verify=self.enterContext(patch.object(sw.up,"verify"))
         self.enterContext(patch.object(sw.up.subprocess,"run"))
         self.enterContext(patch.object(sw.session,"docker_port",side_effect=lambda:
             8890 if sw.COMPOSE.read_bytes()==before["compose.yaml"] else 18890))
@@ -133,9 +134,79 @@ class Portal(unittest.TestCase):
         self.assertEqual(sw.read_all(),self.old)
         self.assertFalse(sw.ACTIVE.exists())
 
+    def late_recovery(self):
+        sw.switch(self.d,self.old,self.new,self.origin,"image")
+        self.health.side_effect=RuntimeError("HTTP 502")
+        with self.assertRaisesRegex(RuntimeError,"502"):
+            sw.restore(self.d)
+        self.health.assert_called_with(8890,self.origin,sw.STARTUP_TIMEOUT)
+        self.assertTrue(sw.ACTIVE.is_file())
+        self.assertEqual(sw.read_all(),self.old)
+        self.health.side_effect=None
+        self.remove.reset_mock()
+        self.recreate.reset_mock()
+        self.verify.reset_mock()
+        self.front=self.enterContext(patch.object(sw,"exists",return_value=False))
+
+    def test_confirm_late_rollback_never_restarts(self):
+        self.late_recovery()
+        with patch.object(sw.up,"install") as install, patch.object(sw.up,"put") as put:
+            sw.finish_rollback(self.d,check_only=True)
+            self.assertTrue(sw.ACTIVE.exists())
+            sw.finish_rollback(self.d)
+            self.verify.assert_called_with({k:v for k,v in self.old.items() if k!="compose.yaml"})
+            self.assertFalse(sw.ACTIVE.exists())
+            self.assertTrue((self.d/"manifest.json").exists())
+            self.assertEqual(sw.read_all(),self.old)
+            self.remove.assert_not_called()
+            self.recreate.assert_not_called()
+            install.assert_not_called()
+            put.assert_not_called()
+
+    def test_confirmation_keeps_record_if_unhealthy_or_wrong_mapping(self):
+        self.late_recovery()
+        self.health.side_effect=RuntimeError("HTTP 502")
+        self.assertRaises(RuntimeError,sw.finish_rollback,self.d)
+        self.health.side_effect=None
+        with patch.object(sw.session,"docker_port",return_value=18890):
+            self.assertRaises(ValueError,sw.finish_rollback,self.d)
+        self.verify.side_effect=RuntimeError("9182 unhealthy")
+        self.assertRaises(RuntimeError,sw.finish_rollback,self.d)
+        self.assertTrue(sw.ACTIVE.is_file())
+        self.recreate.assert_not_called()
+
+    def test_confirmation_rejects_front_and_drift(self):
+        self.late_recovery()
+        self.front.return_value=True
+        self.assertRaises(ValueError,sw.finish_rollback,self.d)
+        self.front.return_value=False
+        self.paths["api.py"].write_bytes(b"changed")
+        self.assertRaises(ValueError,sw.finish_rollback,self.d)
+        self.assertTrue(sw.ACTIVE.is_file())
+        self.remove.assert_not_called()
+        self.recreate.assert_not_called()
+
+    def test_progress_and_delayed_startup(self):
+        elapsed=0
+        def pause(seconds):
+            nonlocal elapsed
+            elapsed+=seconds
+        def delayed(*_):
+            if elapsed<340:
+                return 502,{},b""
+            return 200,{"Content-Type":"application/json"},b"{}"
+        with patch.object(sw.time,"monotonic",side_effect=lambda: elapsed), \
+             patch.object(sw.time,"sleep",side_effect=pause), \
+             patch.object(sw,"fetch",side_effect=delayed),patch("builtins.print") as progress:
+            self.real_wait(18890,self.origin,sw.STARTUP_TIMEOUT)
+            self.assertEqual(elapsed,340)
+            self.assertGreater(progress.call_count,10)
+            self.assertIn("HTTP 502",progress.call_args_list[0].args[0])
+            self.assertIn("已就绪",progress.call_args.args[0])
+
     def test_interruption(self):
         self.nginx.side_effect=KeyboardInterrupt
-        self.assertRaises(KeyboardInterrupt,sw.switch,self.d,self.old,self.new,self.origin,"image")
+        self.assertRaisesRegex(SystemExit,"原服务已恢复",sw.switch,self.d,self.old,self.new,self.origin,"image")
         self.assertEqual(sw.read_all(),self.old)
         self.assertFalse(sw.ACTIVE.exists())
 

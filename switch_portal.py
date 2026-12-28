@@ -1,5 +1,6 @@
 """Keep the external 8890 entry. Only a prepared, policy-preserving CE plan may switch."""
 import argparse
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ LABEL = "org.gitprobe.entry"
 BACKUP = Path("/var/backups/gitprobe-entry-8890")
 ACTIVE = BACKUP/"active"
 PORT, INNER = 8890, 18890
+STARTUP_TIMEOUT = 900
 
 
 def run(*cmd, timeout=60, stdin=None):
@@ -125,16 +127,26 @@ def fetch(port,path,origin,ui=False):
 
 
 def wait_health(port,origin,timeout=180):
-    end=time.monotonic()+timeout
+    start=time.monotonic()
+    end=start+timeout
+    next_report=start
+    last="尚无响应"
     while time.monotonic()<end:
         try:
             code,h,body=fetch(port,"/api/v1/health",origin)
+            last=f"HTTP {code}" if code!=200 else "HTTP 200，健康接口未返回 JSON 对象"
             if code==200 and "json" in h.get("Content-Type","").lower() and isinstance(json.loads(body),dict):
+                if timeout>=60:
+                    print(f"OK Appsmith {port} 健康接口已就绪，等待 {int(time.monotonic()-start)} 秒",flush=True)
                 return
-        except (ValueError,OSError):
-            pass
+        except (ValueError,OSError,HTTPException) as exc:
+            last=type(exc).__name__
+        now=time.monotonic()
+        if now>=next_report:
+            print(f"等待 Appsmith {port} 就绪，已等待 {int(now-start)}/{timeout} 秒，最近结果 {last}",flush=True)
+            next_report=now+15
         time.sleep(2)
-    raise RuntimeError("Appsmith 健康检查失败，端口 "+str(port))
+    raise RuntimeError(f"Appsmith 健康检查超时，端口 {port}，最近结果 {last}")
 
 
 def check_routes(port,origin,live,probe_id=None):
@@ -276,14 +288,38 @@ def prepare(directory,old,new,origin,image):
 
 
 def recreate():
+    print("正在更新 Appsmith 容器，容器启动后还需等待内部服务就绪。",flush=True)
     run(*DOCKER,"up","-d","--no-deps","--pull","never","appsmith",timeout=300)
 
 
-def restore(directory):
+def backup_files(directory):
     manifest=json.loads((directory/"manifest.json").read_bytes())
-    current=up.hashes(read_all())
     old={k:(directory/k).read_bytes() for k in paths()}
     require(up.hashes(old)==manifest["before"],"备份文件已变化，请人工核对")
+    return manifest,old
+
+
+def finish_rollback(directory,check_only=False):
+    """Verify a late recovery without restarting any service or writing configuration."""
+    manifest,old=backup_files(directory)
+    require(read_all()==old,"当前文件与回滚前保存的原配置不一致，保留记录")
+    require(not exists(FRONT),"入口容器仍存在，无法确认已回滚")
+    wait_health(PORT,manifest["origin"],15)
+    require(session.docker_port()==PORT,"Appsmith 尚未直接映射到 8890")
+    up.verify({k:v for k,v in old.items() if k!="compose.yaml"})
+    require(read_all()==old and not exists(FRONT) and ACTIVE.read_text(encoding="ascii")==directory.name,
+            "核验期间配置或入口状态已变化，保留记录")
+    print("OK 原配置、Appsmith 8890 和申请服务 9182 已核验。")
+    if check_only:
+        print("回滚待确认，运行 sudo python3 -B switch_portal.py --finish-rollback 完成核验。")
+        return
+    ACTIVE.unlink()
+    print("OK 已结束回滚，未重启服务。保留备份",directory)
+
+
+def restore(directory):
+    manifest,old=backup_files(directory)
+    current=up.hashes(read_all())
     require(all(v in (manifest["before"][k],manifest["after"][k]) for k,v in current.items()),
             "检测到切换后另有配置修改，拒绝覆盖。请核对备份 "+str(directory))
     remove_own(FRONT,directory.name)
@@ -291,7 +327,7 @@ def restore(directory):
     recreate()
     data={k:v for k,v in old.items() if k!="compose.yaml"}
     up.install(paths(),data)
-    wait_health(PORT,manifest["origin"],300)
+    wait_health(PORT,manifest["origin"],STARTUP_TIMEOUT)
     require(session.docker_port()==PORT,"原端口恢复检查失败")
     ACTIVE.unlink(missing_ok=True)
     print("已恢复原 Compose、8890、9182 和原授权配置。未更改业务数据。")
@@ -310,14 +346,21 @@ def switch(directory,old,new,origin,image):
         recreate()
         # Restore the external listener before waiting for the Appsmith JVM to start.
         nginx(directory/"front.conf",image,directory.name,FRONT)
-        wait_health(INNER,origin,300)
+        wait_health(INNER,origin,STARTUP_TIMEOUT)
         require(session.docker_port()==INNER,"内部 Appsmith 端口检查失败")
         wait_health(PORT,origin,20)
         up.install(paths(),{k:v for k,v in new.items() if k!="compose.yaml"})
         check_routes(PORT,origin,True)
     except (Exception,KeyboardInterrupt) as exc:
-        print("切换未通过，开始恢复原服务。原因",exc,flush=True)
-        restore(directory)
+        reason="收到中断信号" if isinstance(exc,KeyboardInterrupt) else str(exc)
+        print("切换未通过，开始恢复原服务。原因",reason,flush=True)
+        try:
+            restore(directory)
+        except (Exception,KeyboardInterrupt):
+            print("回滚未确认，保留备份",directory,"。先运行 --status，原服务恢复后可用 --finish-rollback 核验。",flush=True)
+            raise
+        if isinstance(exc,KeyboardInterrupt):
+            raise SystemExit("切换已中断，原服务已恢复。") from None
         raise
     print("OK 已验证 8890 上的原站首页、健康接口、内嵌表单和未登录拦截。请通过原域名验证登录。")
     print("Ec2Request URL",origin+"/gitprobe-ec2/")
@@ -331,6 +374,7 @@ def main():
     mode.add_argument("--check",action="store_true")
     mode.add_argument("--switch",action="store_true")
     mode.add_argument("--rollback",action="store_true")
+    mode.add_argument("--finish-rollback",action="store_true",help="仅核验已还原的配置和服务，成功后结束回滚记录，不重启服务")
     mode.add_argument("--status",action="store_true")
     parser.add_argument("--image",default="nginx:stable-alpine")
     args=parser.parse_args()
@@ -340,8 +384,15 @@ def main():
     require(not BACKUP.is_symlink() and BACKUP.stat().st_uid==0 and not BACKUP.stat().st_mode & 0o077,
             "请核对备份目录权限")
     with (BACKUP/"lock").open("a") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if args.rollback or args.status:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("已有入口操作正在运行，请查看原进程的进度，勿重复切换") from None
+        if args.status and not ACTIVE.exists():
+            require(not exists(FRONT) and session.docker_port()==PORT,"无切换记录，当前入口与原 8890 映射不符")
+            print("OK Appsmith 直接监听 8890，无在用切换记录。")
+            return
+        if args.rollback or args.status or args.finish_rollback:
             require(ACTIVE.is_file(),"没有本工具记录的在用切换")
             marker=ACTIVE.read_text(encoding="ascii")
             require(re.fullmatch("entry-[a-z0-9_]+",marker),"备份编号无效")
@@ -350,7 +401,17 @@ def main():
             if args.rollback:
                 restore(directory)
                 return
-            print("备份",directory,"前置容器",exists(FRONT),"Appsmith 端口",session.docker_port())
+            if args.finish_rollback:
+                finish_rollback(directory)
+                return
+            front=exists(FRONT)
+            print("备份",directory,"前置容器",front,flush=True)
+            if not front:
+                finish_rollback(directory,check_only=True)
+                return
+            port=session.docker_port()
+            print("Appsmith 端口",port)
+            require(port==INNER,"前置容器存在，但 Appsmith 端口未切换到 18890")
             check_routes(PORT,json.loads((directory/"manifest.json").read_bytes())["origin"],True)
             print("OK 本机 8890 和表单通过")
             return
