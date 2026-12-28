@@ -1,9 +1,12 @@
 """Keep the external 8890 entry. Only a prepared, policy-preserving CE plan may switch."""
 import argparse
+from contextlib import contextmanager
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -22,10 +25,12 @@ LABEL = "org.gitprobe.entry"
 BACKUP = Path("/var/backups/gitprobe-entry-8890")
 ACTIVE = BACKUP/"active"
 PORT, INNER = 8890, 18890
+# A cold Appsmith start on this host takes about five minutes.
+START_WAIT = 900
 
 
-def run(*cmd, timeout=60, stdin=None):
-    result = subprocess.run(cmd, input=stdin, text=True, timeout=timeout,
+def run(*cmd, timeout=60, stdin=None, detach=False):
+    result = subprocess.run(cmd, input=stdin, text=True, timeout=timeout, start_new_session=detach,
                             stdout=subprocess.PIPE, check=True)
     return result.stdout.strip()
 
@@ -125,16 +130,23 @@ def fetch(port,path,origin,ui=False):
 
 
 def wait_health(port,origin,timeout=180):
-    end=time.monotonic()+timeout
+    start=time.monotonic()
+    end=start+timeout
+    shown,last=start,"无响应"
     while time.monotonic()<end:
         try:
             code,h,body=fetch(port,"/api/v1/health",origin)
             if code==200 and "json" in h.get("Content-Type","").lower() and isinstance(json.loads(body),dict):
                 return
-        except (ValueError,OSError):
-            pass
+            last="HTTP "+str(code)
+        except (ValueError,OSError,HTTPException) as exc:
+            last=str(exc) or type(exc).__name__
+        now=time.monotonic()
+        if now-shown>=15:
+            shown=now
+            print(f"等待 Appsmith 启动，端口 {port}，已等 {int(now-start)} 秒，最长 {timeout} 秒，当前 {last}。请勿按 Ctrl+C",flush=True)
         time.sleep(2)
-    raise RuntimeError("Appsmith 健康检查失败，端口 "+str(port))
+    raise RuntimeError(f"Appsmith 健康检查失败，端口 {port}，等待 {timeout} 秒，最后状态 {last}")
 
 
 def check_routes(port,origin,live,probe_id=None):
@@ -276,7 +288,20 @@ def prepare(directory,old,new,origin,image):
 
 
 def recreate():
-    run(*DOCKER,"up","-d","--no-deps","--pull","never","appsmith",timeout=300)
+    # Detached from the terminal so Ctrl+C cannot stop Compose halfway through a recreate.
+    run(*DOCKER,"up","-d","--no-deps","--pull","never","appsmith",timeout=600,detach=True)
+
+
+@contextmanager
+def uninterrupted():
+    # A second Ctrl+C or a dropped SSH session must not abandon the rollback.
+    names=[s for s in ("SIGINT","SIGHUP","SIGTERM") if hasattr(signal,s)]
+    previous={getattr(signal,s):signal.signal(getattr(signal,s),signal.SIG_IGN) for s in names}
+    try:
+        yield
+    finally:
+        for number,handler in previous.items():
+            signal.signal(number,handler)
 
 
 def restore(directory):
@@ -291,7 +316,7 @@ def restore(directory):
     recreate()
     data={k:v for k,v in old.items() if k!="compose.yaml"}
     up.install(paths(),data)
-    wait_health(PORT,manifest["origin"],300)
+    wait_health(PORT,manifest["origin"],START_WAIT)
     require(session.docker_port()==PORT,"原端口恢复检查失败")
     ACTIVE.unlink(missing_ok=True)
     print("已恢复原 Compose、8890、9182 和原授权配置。未更改业务数据。")
@@ -310,22 +335,28 @@ def switch(directory,old,new,origin,image):
         recreate()
         # Restore the external listener before waiting for the Appsmith JVM to start.
         nginx(directory/"front.conf",image,directory.name,FRONT)
-        wait_health(INNER,origin,300)
+        wait_health(INNER,origin,START_WAIT)
         require(session.docker_port()==INNER,"内部 Appsmith 端口检查失败")
         wait_health(PORT,origin,20)
         up.install(paths(),{k:v for k,v in new.items() if k!="compose.yaml"})
         check_routes(PORT,origin,True)
     except (Exception,KeyboardInterrupt) as exc:
-        print("切换未通过，开始恢复原服务。原因",exc,flush=True)
-        restore(directory)
+        reason="收到中断信号" if isinstance(exc,KeyboardInterrupt) else str(exc) or type(exc).__name__
+        print("切换未通过，开始恢复原服务，期间忽略 Ctrl+C。原因",reason,flush=True)
+        with uninterrupted():
+            restore(directory)
         raise
     print("OK 已验证 8890 上的原站首页、健康接口、内嵌表单和未登录拦截。请通过原域名验证登录。")
     print("Ec2Request URL",origin+"/gitprobe-ec2/")
 
 
+def pending(directory):
+    """True when a rollback already put every file back but could not confirm health."""
+    return up.hashes(read_all())==json.loads((directory/"manifest.json").read_bytes())["before"]
+
+
 def main():
     import fcntl
-    import signal
     parser=argparse.ArgumentParser(description=__doc__)
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check",action="store_true")
@@ -348,8 +379,10 @@ def main():
             directory=BACKUP/marker
             require(not directory.is_symlink(),"备份目录异常")
             if args.rollback:
-                restore(directory)
+                with uninterrupted():
+                    restore(directory)
                 return
+            require(not pending(directory),"上次切换未生效，原配置文件已恢复，只差收尾确认。请运行 --rollback")
             print("备份",directory,"前置容器",exists(FRONT),"Appsmith 端口",session.docker_port())
             check_routes(PORT,json.loads((directory/"manifest.json").read_bytes())["origin"],True)
             print("OK 本机 8890 和表单通过")

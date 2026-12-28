@@ -46,7 +46,7 @@ cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --check
 cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --switch
 ```
 
-不要额外执行 setup_session.py --install。工具重新预检，备份 compose.yaml、catalog.json、api.py 和 form.html 到 /var/backups/gitprobe-entry-8890/entry-*，随后只改 Compose 的端口映射，启动服务器内转发容器，等待 Appsmith 就绪（最长 300 秒），更新 FastAPI 的会话校验端口和正式表单，重启 9182。保留备份目录，运行中的容器通过它加载 front.conf。若切换过程中命令失败或本机健康检查失败，会尝试恢复原配置。如果服务器断电或进程被强制终止，需用第 5 节的回滚命令。
+不要额外执行 setup_session.py --install。工具重新预检，备份 compose.yaml、catalog.json、api.py 和 form.html 到 /var/backups/gitprobe-entry-8890/entry-*，随后只改 Compose 的端口映射，启动服务器内转发容器，等待 Appsmith 就绪（通常约 5 分钟，最长 900 秒，每 15 秒打印进度，期间不要按 Ctrl+C），更新 FastAPI 的会话校验端口和正式表单，重启 9182。保留备份目录，运行中的容器通过它加载 front.conf。若切换过程中命令失败或本机健康检查失败，会尝试恢复原配置。如果服务器断电或进程被强制终止，需用第 5 节的回滚命令。
 
 ```bash
 cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --status
@@ -67,6 +67,8 @@ cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --status
 ```bash
 cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --rollback
 ```
+
+若 --switch 提示“已有切换记录”，或 --status 提示原配置已恢复，说明上次自动恢复未等到 Appsmith 就绪。运行上面的回滚命令收尾后，可直接重新 --switch。
 
 脚本核对备份和前置容器归属，只移除本次创建的转发容器，恢复原端口、原来三个应用文件和原 9182 服务，重建原 Appsmith 容器并检查 8890。若文件已有其他变更，先核对备份目录差异，脚本会拒绝覆盖。Appsmith 编辑器中恢复原 URL、srcDoc、事件与查询设置，若发布过则重新 Deploy。不会撤回之前已提交的 Git、AWS 操作或恢复用户编辑的业务数据。
 

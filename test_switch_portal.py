@@ -20,7 +20,7 @@ class Portal(unittest.TestCase):
         self.enterContext(patch.object(sw,"paths",return_value=self.paths))
         self.enterContext(patch.object(sw,"COMPOSE",self.paths["compose.yaml"]))
         self.enterContext(patch.object(sw,"ACTIVE",self.base/"active"))
-        self.enterContext(patch("builtins.print"))
+        self.printed=self.enterContext(patch("builtins.print"))
         cfg={"repo":"lab/private","targets":[{"policy":{"users":["ops.hk"]}}]}
         before={"catalog.json":json.dumps(cfg).encode(),"compose.yaml":b'ports:\n - "0.0.0.0:8890:80"\n',
                 "api.py":b"old","form.html":b"old html"}
@@ -39,6 +39,7 @@ class Portal(unittest.TestCase):
         self.routes=self.enterContext(patch.object(sw,"check_routes"))
         self.real_remove=sw.remove_own
         self.remove=self.enterContext(patch.object(sw,"remove_own"))
+        self.real_health=sw.wait_health
         self.health=self.enterContext(patch.object(sw,"wait_health"))
         self.enterContext(patch.object(sw.up,"verify"))
         self.enterContext(patch.object(sw.up.subprocess,"run"))
@@ -138,6 +139,41 @@ class Portal(unittest.TestCase):
         self.assertRaises(KeyboardInterrupt,sw.switch,self.d,self.old,self.new,self.origin,"image")
         self.assertEqual(sw.read_all(),self.old)
         self.assertFalse(sw.ACTIVE.exists())
+
+    def test_slow_start_is_reported(self):
+        clock=iter(range(0,10000,10))
+        ok=(200,{"Content-Type":"application/json"},b"{}")
+        busy=(502,{"Content-Type":"text/html"},b"")
+        with patch.object(sw.time,"monotonic",side_effect=lambda:next(clock)), \
+             patch.object(sw.time,"sleep"), \
+             patch.object(sw,"fetch",side_effect=[sw.HTTPException("bad"),busy,busy,busy,ok]):
+            self.real_health(18890,self.origin,sw.START_WAIT)
+        self.assertIn("HTTP 502","".join(str(c) for c in self.printed.call_args_list))
+        with patch.object(sw.time,"monotonic",side_effect=lambda:next(clock)), \
+             patch.object(sw.time,"sleep"), patch.object(sw,"fetch",return_value=busy):
+            with self.assertRaisesRegex(RuntimeError,"HTTP 502"):
+                self.real_health(18890,self.origin,100)
+
+    def test_rollback_ignores_second_interrupt(self):
+        self.nginx.side_effect=KeyboardInterrupt
+        def again(*_):
+            sw.signal.raise_signal(sw.signal.SIGINT)
+        self.health.side_effect=again
+        before=sw.signal.getsignal(sw.signal.SIGINT)
+        self.assertRaises(KeyboardInterrupt,sw.switch,self.d,self.old,self.new,self.origin,"image")
+        self.health.assert_called_once()
+        self.assertFalse(sw.ACTIVE.exists())
+        self.assertIs(sw.signal.getsignal(sw.signal.SIGINT),before)
+
+    def test_unconfirmed_rollback_can_be_finished(self):
+        self.nginx.side_effect=KeyboardInterrupt
+        self.health.side_effect=RuntimeError("slow start")
+        self.assertRaises(RuntimeError,sw.switch,self.d,self.old,self.new,self.origin,"image")
+        self.assertTrue(sw.ACTIVE.exists() and sw.pending(self.d))
+        self.health.side_effect=None
+        sw.restore(self.d)
+        self.assertFalse(sw.ACTIVE.exists())
+        self.assertEqual(sw.read_all(),self.old)
 
     def test_never_overwrite_new_config(self):
         sw.switch(self.d,self.old,self.new,self.origin,"image")
