@@ -20,6 +20,7 @@ __pycache__/
 .terraform/
 .terraform.lock.hcl
 **/catalog.json
+**/catalog.json.initial
 **/users.json
 *-catalog.json
 *-outputs.json

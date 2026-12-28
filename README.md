@@ -59,6 +59,22 @@ sudo bash deploy.sh
 5. 用 admin.py issue 给获准申请人签发个人凭证。执行 `python3 appsmith.py https://实际申请服务域名/` 生成正式 Iframe 导入文件。正式页面按个人权限获取选项、提交申请、查看 PR 和执行状态。不要把管理员取数页的事件代码带到正式页面。
 6. 第一单验证 Gitea 合并、S3 版本、计划与审批后选择拒绝。实际创建需要另行批准开启 EnableApply 并审核新申请。此产品没有自动删除功能。
 
+### 用 GetEc2Options 初始化首个香港目标
+
+适用于已经执行 `install.sh`、正式服务尚未启动且仍保留原始示例配置的 ECS。要求 06 已在本机提供账号级只读选项，同机 Gitea 使用 HTTP 9173。将 `OWNER/REPO`、写机器人和申请人标识替换为当前站点的值。在源代码目录运行，无需重新安装。
+
+```bash
+cd /opt/GitProbe-EC2
+sudo python3 -B prepare_catalog.py --repo OWNER/REPO --bot git-ec2-bot --user ops.hk
+```
+
+1. 工具从本机 06 单元读取网关，用 06 的密钥访问与 Appsmith 相同的 `GET /api/v1/ec2/options`。核对显示的账号、区域和仓库。无需粘贴 Appsmith 的响应、令牌或私钥。04 查询身份会补查 AMI 所有者，并排除多条设备映射的镜像。
+2. 依次按序号选 VPC、每个 VPC 的子网和安全组、AMI、实例规格、已有密钥对。输入 `1 2` 可多选，`/t3.` 筛选规格，`/` 恢复列表，`q` 取消。保留密钥对完整名称。请自行确认子网路由、运维通道、密钥使用权与费用。若无合规网络，先核对 06 返回的子网和安全组限制。
+3. 工具默认设置 `auto_merge=true`、`enabled=false`，申请人默认为 `ops.hk`，系统盘上限为 100 GiB。默认 `appsmith=null`，适合独立访问。若已有受信来源可追加 `--appsmith https://实际域名`。加 `--preview` 可只预览和校验。正常模式核对摘要后输入 `SAVE`，工具用正式策略复核全部选择，备份初始文件到 `/etc/gitprobe-ec2/catalog.json.initial`，再原子替换 `/etc/gitprobe-ec2/catalog.json`。已有自定义配置或已有备份时不会覆盖。
+4. 执行 `sudo python3 -B git-read-check.py`，按提示确认仓库全名。通过后按正式申请链路第 3 步生成模板。保留其余目标停用及角色、桶、流水线占位符，等堆栈输出后执行 `admin.py bind`。上述命令不会写入 Gitea 或 AWS，也不会启动服务。
+
+9184 返回当前候选，部署策略只包含核准的选项。正式服务会实时校验这些选项。后续更新策略需要重新生成模板、审核栈变更并绑定相符的输出。切勿将生成的配置、模板和备份提交至公共仓库。
+
 ### 同机 Gitea 与单人联调
 
 原主机上执行 `sudo python3 git-read-check.py --preinstall --local --repo OWNER/REPO`。只使用 /etc/gitea-lab/app.ini 的 HTTP_ADDR 和 HTTP_PORT，不使用对外 ROOT_URL。确认目标后输入仓库全名和两个令牌。预检只发 GET，不落盘。把显示的本机根地址填入 catalog.json 的 gitea。仅接受本机网卡绑定的内网 IPv4 或 127.0.0.1 和端口 9173，不走环境代理，不跟随跳转。异机 HTTP 不受支持。
@@ -76,4 +92,4 @@ sudo bash deploy.sh
 
 ## 本地测试
 
-`python3 test_render.py` 可独立验证配置提取和错误角色拦截。安装测试依赖后使用 test_hk.py、test_flow.py、test_hk.cjs 和 test_ui.cjs 验证模拟服务与表单。Terraform 测试使用模拟 AWS Provider。
+`python3 test_render.py` 可独立验证配置提取和错误角色拦截。安装测试依赖后使用 test_catalog.py、test_hk.py、test_flow.py、test_hk.cjs 和 test_ui.cjs 验证模拟服务与表单。Terraform 测试使用模拟 AWS Provider。

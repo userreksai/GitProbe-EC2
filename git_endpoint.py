@@ -29,7 +29,7 @@ def local_http(url):
 
 
 def lab_url(path=Path("/etc/gitea-lab/app.ini")):
-    """Only the pre-install checker reads the lab server configuration."""
+    """Read the lab server configuration during setup, outside the services."""
     cfg=configparser.ConfigParser(interpolation=None,strict=False)
     # Gitea allows global options before the first INI section.
     try:
