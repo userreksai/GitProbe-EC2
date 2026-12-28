@@ -32,6 +32,8 @@ def change(r,**values):
 
 
 def current(authorization:str=Header(default="")):
+    if "appsmith_session" in settings():
+        raise HTTPException(403,"请从 Appsmith 内的 EC2 申请页面访问")
     token=authorization.removeprefix("Bearer ")
     if token!=authorization and matches(r"[A-Za-z0-9_-]{43}",token):
         key=hashlib.sha256(token.encode()).hexdigest()
@@ -61,7 +63,7 @@ def private_repo():
             "请在 Gitea 启用合并请求和创建合并提交")
 
 
-def publish(ticket,auto=False):
+def publish(ticket,auto=False,applicant=None):
     rid=ticket["id"]
     branch="ec2/"+rid
     path="requests/"+rid+".json"
@@ -87,8 +89,9 @@ def publish(ticket,auto=False):
             break
         page+=1
     mode="通过校验后自动合并。" if auto else "请核对唯一的请求文件及用途。"
+    who=applicant+" / "+ticket["user"] if applicant else ticket["user"]
     pr=git("pulls",{"head":branch,"base":"main","title":title,
-        "body":"申请人 "+ticket["user"]+"\n\n"+mode+"合并后仍需在 AWS 审批实际计划。\n\nSHA256 "+digest(ticket)})
+        "body":"申请人 "+who+"\n\n"+mode+"合并后仍需在 AWS 审批实际计划。\n\nSHA256 "+digest(ticket)})
     return pr["number"],head
 
 
@@ -202,6 +205,11 @@ def advance(r):
     ticket=json.loads(r["ticket"])
     stage=r["stage"]
     t=target(ticket["target"],ticket["user"])
+    applicant=r["owner"].removeprefix("appsmith:") if r["owner"].startswith("appsmith:") else None
+    if applicant and stage in ("auto_pending","merging","delivering","pending","review","await_hook"):
+        sc=settings().get("appsmith_session") or {}
+        require(sc.get("target")==ticket["target"] and sc.get("users",{}).get(applicant)==ticket["user"],
+                "Appsmith 申请授权已变更，停止处理")
     require(ticket["policy"]==digest(t["policy"]),"策略已变更，请人工核对")
     auto=stage in ("auto_pending","merging","delivering")
     if auto:
@@ -210,7 +218,7 @@ def advance(r):
     if stage in ("pending","auto_pending"):
         if auto:
             check_ticket(ticket,t["policy"],get_options(t))
-        number,head=publish(ticket,auto)
+        number,head=publish(ticket,auto,applicant) if applicant else publish(ticket,auto)
         return dict(stage="merging" if auto else "review",pr=number,merge_head=head)
     if stage=="merging":
         check_ticket(ticket,t["policy"],get_options(t))
@@ -310,6 +318,8 @@ async def fail(req,exc):
 def index():
     html=(Path(__file__).parent/"form.html").read_text(encoding="utf8")
     cfg=settings()
+    if "appsmith_session" in cfg:
+        return HTMLResponse("请通过 Appsmith 原页面打开 EC2 申请。",status_code=404)
     origin=cfg.get("appsmith") or "'none'"
     # Optional single-user tunnel. Never allow an arbitrary HTTP host or wildcard.
     port=cfg.get("appsmith_ssh_port")
@@ -353,9 +363,13 @@ def preview(data:dict,user=Depends(current)):
 @app.post("/api/v2/requests")
 def create(data:dict,idempotency_key:str=Header(),user=Depends(current),
            expected_merge:str|None=Header(default=None)):
+    return save_request(data,idempotency_key,user,expected_merge,user)
+
+
+def save_request(data,idempotency_key,user,expected_merge,owner):
     require(matches("[0-9a-f]{32}",idempotency_key))
     def existing(c):
-        old=c.execute("SELECT * FROM jobs WHERE owner=? AND idem=?",(user,idempotency_key)).fetchone()
+        old=c.execute("SELECT * FROM jobs WHERE owner=? AND idem=?",(owner,idempotency_key)).fetchone()
         if old:
             v=json.loads(old["ticket"])
             require(encode({"target":v["target"],"params":v["params"]})==encode(data),"重复提交内容不一致")
@@ -375,19 +389,23 @@ def create(data:dict,idempotency_key:str=Header(),user=Depends(current),
         if saved:
             return saved
         c.execute("INSERT INTO jobs(id,owner,idem,ticket,stage) VALUES (?,?,?,?,?)",
-                  (r["id"],user,idempotency_key,encode(r).decode(),"auto_pending" if t.get("auto_merge") else "pending"))
+                  (r["id"],owner,idempotency_key,encode(r).decode(),"auto_pending" if t.get("auto_merge") else "pending"))
     return {"id":r["id"]}
 
 
 @app.get("/api/v2/requests")
 def history(user=Depends(current)):
+    return owned_history(user,user)
+
+
+def owned_history(user,owner,scope=None):
     allowed={t["policy"]["id"] for t in targets(user)}
     with db() as c:
-        rows=c.execute("SELECT * FROM jobs WHERE owner=? ORDER BY rowid DESC LIMIT 100",(user,)).fetchall()
+        rows=c.execute("SELECT * FROM jobs WHERE owner=? ORDER BY rowid DESC LIMIT 100",(owner,)).fetchall()
     items=[]
     for r in rows:
         ticket=json.loads(r["ticket"])
-        if ticket["target"] not in allowed:
+        if ticket["target"] not in allowed or (scope and (ticket["target"]!=scope or ticket["user"]!=user)):
             continue
         c=settings()
         items.append(dict(id=r["id"],created=ticket["created"],target=ticket["target"],params=ticket["params"],
@@ -395,3 +413,115 @@ def history(user=Depends(current)):
             execution=r["execution"],sha=r["sha"],version=r["version"],
             result=json.loads(r["result"] or "null"),error=r["err"]))
     return items
+
+
+# CE session mode is available only below the reverse proxy's same-origin prefix.
+PORTAL="/gitprobe-ec2/"
+
+
+@app.middleware("http")
+async def private_responses(request, call_next):
+    response=await call_next(request)
+    if request.url.path.startswith(PORTAL):
+        response.headers["Cache-Control"]="private, no-store"
+        response.headers["Vary"]="Cookie"
+    return response
+
+
+def portal_config(request):
+    cfg=settings().get("appsmith_session")
+    if not cfg:
+        raise HTTPException(404)
+    origin=cfg["origin"]
+    if (request.headers.get("host","").lower()!=origin.split("://",1)[1]
+        or request.headers.get("origin",origin)!=origin
+        or request.headers.get("sec-fetch-site","same-origin") not in ("same-origin","none")):
+        raise HTTPException(403,"请从配置的 Appsmith 域名访问")
+    return cfg
+
+
+def verified_email(port,sid):
+    # Send only this instance's session cookie to the fixed local Appsmith UI.
+    # Never trust a client-supplied user name, destination, redirect or proxy.
+    if not matches(r"[a-zA-Z0-9._~%+=/-]{8,512}",sid):
+        raise HTTPException(401,"请先登录 Appsmith")
+    require(type(port) is int and 1<=port<=65535,"请检查本机 Appsmith 映射端口")
+    try:
+        with requests.Session() as http:
+            http.trust_env=False
+            result=http.get(f"http://127.0.0.1:{port}/api/v1/users/me",
+                headers={"Cookie":"SESSION="+sid,"Accept":"application/json","Cache-Control":"no-cache"},
+                allow_redirects=False,timeout=(2,6))
+        if result.status_code in (401,403):
+            raise HTTPException(401,"Appsmith 会话已过期，请重新登录 Appsmith")
+        if result.status_code!=200:
+            raise ValueError()
+        profile=result.json()["data"]
+        email=profile.get("email","")
+        if (profile.get("isAnonymous") is not False or profile.get("isEnabled") is not True
+                or not isinstance(email,str) or not email):
+            raise HTTPException(401,"请使用有效的 Appsmith 账号登录")
+        return email.lower()
+    except (requests.RequestException,ValueError,TypeError,AttributeError,KeyError):
+        raise HTTPException(503,"无法向本机 Appsmith 确认登录状态，请检查端口及版本")
+
+
+def actor(request:Request):
+    cfg=portal_config(request)
+    if request.headers.get("x-gitprobe-ui")!="ec2" or (request.method=="POST" and (
+            request.headers.get("origin")!=cfg["origin"] or
+            request.headers.get("content-type","").split(";")[0].strip()!="application/json")):
+        raise HTTPException(403,"请在原申请页面操作")
+    email=verified_email(cfg["port"],request.cookies.get("SESSION"))
+    principal=cfg["users"].get(email)
+    if not principal or list(cfg["users"].values()).count(principal)!=1:
+        raise HTTPException(403,"该 Appsmith 账号尚未单独授权")
+    # Also bind the open form to the identity that loaded it. The header never grants access.
+    if request.url.path!=PORTAL+"api/v2/targets" and request.headers.get("x-gitprobe-viewer")!=email:
+        raise HTTPException(403,"登录账号已变化，请刷新 Appsmith")
+    return email,principal,target(cfg["target"],principal)
+
+
+@app.get(PORTAL)
+def session_form(request:Request):
+    portal_config(request)
+    html=(Path(__file__).parent/"form.html").read_text(encoding="utf8")
+    # The session page has no second login form, even in its initial HTML.
+    head,tail=html.split('<section id="login"',1)
+    html=head+tail.split('</section>',1)[1]
+    return HTMLResponse(html,headers={"Cache-Control":"private, no-store","Referrer-Policy":"no-referrer",
+        "Content-Security-Policy":"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"})
+
+
+@app.get(PORTAL+"api/v2/targets")
+def session_targets(auth=Depends(actor)):
+    email,user,t=auth
+    row={k:t["policy"][k] for k in ("id","app","environment","site","region")}
+    return {"user":email,"targets":[dict(row,auto_merge=t.get("auto_merge",False))]}
+
+
+@app.get(PORTAL+"api/v2/options/{alias}")
+def session_options(alias:str,auth=Depends(actor)):
+    t=auth[2]
+    require(t["policy"]["id"]==alias,"未授权的部署目标")
+    return get_options(t)
+
+
+@app.post(PORTAL+"api/v2/preview")
+def session_preview(data:dict,auth=Depends(actor)):
+    require(data.get("target")==auth[2]["policy"]["id"],"未授权的部署目标")
+    return inspect(data,auth[1])[1]
+
+
+@app.post(PORTAL+"api/v2/requests")
+def session_create(data:dict,idempotency_key:str=Header(),expected_merge:str=Header(),auth=Depends(actor)):
+    email,user,t=auth
+    require(data.get("target")==t["policy"]["id"],"未授权的部署目标")
+    return save_request(data,idempotency_key,user,expected_merge,"appsmith:"+email)
+
+
+@app.get(PORTAL+"api/v2/requests")
+def session_history(auth=Depends(actor)):
+    email,user,t=auth
+    return owned_history(user,"appsmith:"+email,t["policy"]["id"])

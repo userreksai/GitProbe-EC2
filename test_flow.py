@@ -3,7 +3,7 @@ import base64, copy, hashlib, hmac, io, json, runpy, tempfile, unittest, zipfile
 from pathlib import Path
 from unittest.mock import Mock,patch
 from fastapi.testclient import TestClient
-import api, common, policy, runner, stack, upload, appsmith, admin, git_endpoint
+import api, common, policy, runner, stack, upload, appsmith, admin, git_endpoint, setup_session
 
 ROOT=Path(__file__).parent
 V="vpc-1234567890abcdef0"
@@ -78,6 +78,83 @@ class Flow(unittest.TestCase):
         with patch.object(common.boto3,"Session") as ses:
             ses.return_value.client.return_value.get_caller_identity.return_value={"Account":"000000000001"}
             self.assertRaises(policy.Denied,common.session,self.t,"query")
+
+    def test_ce_grants(self):
+        first="one@example.org=ops.hk"
+        second="two@example.org=ops.two"
+        cfg=copy.deepcopy(self.cfg)
+        params=(cfg,"hk-test","https://portal.example.org/",8899)
+        t,changed=setup_session.configure(*params,[first])
+        self.assertFalse(changed)
+        self.assertEqual(t["policy"],self.p)
+        self.assertRaises(ValueError,setup_session.configure,*params,[first,"two@example.org=ops.hk"])
+        t,changed=setup_session.configure(*params,[first,second])
+        self.assertTrue(changed)
+        self.assertEqual(stack.build(t)["Outputs"]["PolicyHash"]["Value"],policy.digest(t["policy"]))
+        self.assertNotIn("one@example.org",json.dumps(stack.build(t)))
+
+    def test_ce_session(self):
+        portal="https://portal.example.org"
+        setup_session.configure(self.cfg,"hk-test",portal,8899,
+                                ["one@example.org=ops.hk","two@example.org=ops.two"])
+        (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+        c=self.client
+        base="/gitprobe-ec2/api/v2/"
+        host={"Host":"portal.example.org"}
+        page=c.get("/gitprobe-ec2/",headers=host)
+        self.assertEqual(page.status_code,200)
+        self.assertNotIn('id="token"',page.text)
+        self.assertNotIn("个人申请凭证",page.text)
+        self.assertIn("frame-ancestors 'self'",page.headers["Content-Security-Policy"])
+        self.assertEqual(c.get("/api/v2/targets").status_code,403)
+        self.assertEqual(c.get("/").status_code,404)
+        common_headers={**host,"X-GitProbe-UI":"ec2","Origin":portal,"Expected-Merge":"auto"}
+        self.assertEqual(c.get(base+"targets",headers=common_headers).status_code,401)
+        http=self.enterContext(patch.object(api.requests,"Session")).return_value.__enter__.return_value
+        current=dict(email="one@example.org",isAnonymous=False,isEnabled=True)
+        result=http.get.return_value
+        result.status_code=200
+        result.json.return_value={"data":current}
+        a={**common_headers,"Cookie":"SESSION=aaaaaaaa; unrelated=ignored","X-GitProbe-Viewer":"one@example.org"}
+        b={**common_headers,"Cookie":"SESSION=bbbbbbbb","X-GitProbe-Viewer":"two@example.org"}
+        self.assertEqual(c.get(base+"targets",headers=a).json()["user"],"one@example.org")
+        http.get.assert_called_with("http://127.0.0.1:8899/api/v1/users/me",
+                     headers={"Cookie":"SESSION=aaaaaaaa","Accept":"application/json","Cache-Control":"no-cache"},
+                     allow_redirects=False,timeout=(2,6))
+        self.assertEqual(c.get(base+"requests",headers=b).status_code,403)
+        born=c.get(base+"options/hk-test",headers=a).json()
+        body=copy.deepcopy(self.body)
+        body["params"]["snapshot"]=born["snapshot"]
+        self.assertEqual(c.post(base+"preview",headers=a,json=body).status_code,200)
+        for bad in [{"Origin":"https://other.example.org"},{"X-GitProbe-UI":""},{"Host":"evil.example.org"}]:
+            self.assertEqual(c.post(base+"requests",headers={**a,**bad},json=body).status_code,403)
+        self.assertEqual(c.post(base+"requests",headers=a,json={**body,"user":"ops.two"}).status_code,409)
+        rid=c.post(base+"requests",headers=a,json=body).json()["id"]
+        self.assertEqual([r["id"] for r in c.get(base+"requests",headers=a).json()],[rid])
+        current["email"]="two@example.org"
+        self.assertEqual(c.post(base+"requests",headers=a,json=body).status_code,403)
+        self.assertEqual(c.get(base+"requests",headers=b).json(),[])
+        second=c.post(base+"requests",headers=b,json=body).json()["id"]
+        self.assertNotEqual(second,rid)
+        self.assertEqual([r["id"] for r in c.get(base+"requests",headers=b).json()],[second])
+        with common.db() as conn:
+            rows=conn.execute("SELECT * FROM jobs ORDER BY rowid").fetchall()
+        self.assertEqual([r["owner"] for r in rows],["appsmith:one@example.org","appsmith:two@example.org"])
+        self.assertEqual([json.loads(r["ticket"])["user"] for r in rows],["ops.hk","ops.two"])
+        with patch.object(api,"publish",return_value=(123,"a"*40)) as fn, patch.object(api,"private_repo"):
+            self.assertEqual(api.advance(rows[0])["stage"],"merging")
+            self.assertEqual(fn.call_args.args[2],"one@example.org")
+        current["email"]="unknown@example.org"
+        self.assertEqual(c.get(base+"targets",headers=a).status_code,403)
+        current.update(email="one@example.org",isAnonymous=True)
+        self.assertEqual(c.get(base+"targets",headers=a).status_code,401)
+        current.update(isAnonymous=False,isEnabled=False)
+        self.assertEqual(c.get(base+"targets",headers=a).status_code,401)
+        result.status_code=302
+        self.assertEqual(c.get(base+"targets",headers=a).status_code,503)
+        del self.cfg["appsmith_session"]["users"]["one@example.org"]
+        (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+        self.assertRaises(policy.Denied,api.advance,rows[0])
 
     def test_single_ancestor(self):
         def root(https, port):

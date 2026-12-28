@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import upgrade_appsmith as upgrade
+import setup_session as setup
 
 
 class Upgrade(unittest.TestCase):
@@ -83,3 +84,30 @@ class Upgrade(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.invoke(*self.ssh,"--install")
         self.assertFalse(self.backups.exists())
+
+    def test_session_plan_install_and_revert(self):
+        self.enterContext(patch.object(setup,"STAGE",self.backups/"session-plan"))
+        self.enterContext(patch.object(setup,"docker_port",return_value=8899))
+        self.enterContext(patch.object(setup.os,"umask"))
+        cfg=json.loads(self.cfg.read_bytes().replace(b"-00000000000000000",b"-1234567890abcdef0"))
+        cfg["targets"][0]["policy"]["keys"]=["demo-key"]
+        cfg["targets"][0]["policy"]["images"]["ami-1234567890abcdef0"]["owner"]="123456789012"
+        self.cfg.write_text(json.dumps(cfg),encoding="utf8")
+        before=self.files()
+        def call(option,answers=()):
+            with patch("sys.argv",["setup_session.py","--repo",cfg["repo"],option]),patch("builtins.input",side_effect=answers):
+                setup.main()
+        call("--prepare",["https://portal.example.org","user@example.org=ops.hk","dev@example.org=ops.dev",""])
+        self.assertEqual(self.files(),before)
+        self.assertTrue((setup.STAGE/"stack.json").is_file())
+        with self.assertRaises(ValueError):
+            call("--install",["wrong"])
+        self.assertEqual(self.files(),before)
+        expected=json.loads((setup.STAGE/"stack.json").read_bytes())["Outputs"]["PolicyHash"]["Value"]
+        call("--install",[expected])
+        installed=json.loads(self.cfg.read_bytes())
+        self.assertTrue(installed["targets"][0]["auto_merge"])
+        self.assertEqual(installed["appsmith_session"]["users"]["dev@example.org"],"ops.dev")
+        self.assertEqual(installed["targets"][1],cfg["targets"][1])
+        self.invoke("--rollback",next(self.backups.glob("ec2-*")).name)
+        self.assertEqual(self.files(),before)

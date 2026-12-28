@@ -85,6 +85,8 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <script>
 "use strict";
 const DEMO=false;
+const embedded=!DEMO&&!document.getElementById("login");
+let viewer="";
 const $=id=>document.getElementById(id), show=(id,v)=>$(id).hidden=!v, txt=(id,v)=>$(id).textContent=v;
 const val=id=>$(id).value, el=(tag,s)=>{let n=document.createElement(tag); n.textContent=s;return n};
 let token="",targets=[],inv=null,stamp=0,submission,locked=false,records=[],idem=null,previous=null;
@@ -96,13 +98,14 @@ function warn(e){show("notice",!!e);txt("notice",e?e.message:"");if(e)$("notice"
 async function api(path,body,key){
  if(DEMO)return mock(path,body,key);
  const session=token;
- let r=await fetch("/api/v2/"+path,{method:body?"POST":"GET",cache:"no-store",redirect:"error",credentials:"omit",
-  headers:{Authorization:"Bearer "+session,"Content-Type":"application/json",...(key?{"Idempotency-Key":key,"Expected-Merge":expectedMerge}:{})},body:body?JSON.stringify(body):undefined});
+ const auth=embedded?{"X-GitProbe-UI":"ec2","X-GitProbe-Viewer":viewer}:{Authorization:"Bearer "+session};
+ let r=await fetch((embedded?"/gitprobe-ec2":"")+"/api/v2/"+path,{method:body?"POST":"GET",cache:"no-store",redirect:"error",credentials:embedded?"same-origin":"omit",
+  headers:{...auth,"Content-Type":"application/json",...(key?{"Idempotency-Key":key,"Expected-Merge":expectedMerge}:{})},body:body?JSON.stringify(body):undefined});
  if(session!==token)throw Error("登录状态已变化，请刷新页面");
- if(r.status===401){
+ if(r.status===401||(embedded&&r.status===403)){
   token="";clearTimeout(pollTimer);lastId="";idem=previous=submission=inv=null;
   $("request").reset();$("items").replaceChildren();$("details").replaceChildren();show("receipt",false);
-  show("login",true);for(let k of ["entry","tabs","history","exit"])show(k,false);if($("dialog").open)$("dialog").close();txt("badge","未登录")
+  if(!embedded)show("login",true);for(let k of ["entry","tabs","history","exit"])show(k,false);if($("dialog").open)$("dialog").close();txt("badge",embedded?"请核对 Appsmith 登录与授权":"未登录")
  }
  let data=await r.json().catch(()=>({}));
  if(!r.ok)throw Error(typeof data.detail==="string"?data.detail:"请求失败，请检查连接并重试");
@@ -219,13 +222,14 @@ async function list(background=false){
  }catch(e){if(seq===historySeq){txt("histHint","更新失败，请点击刷新状态。");warn(e)}}
 }
 async function start(){
- try{let data=await api("targets");targets=data.targets;show("login",false);show("tabs",true);show("exit",!DEMO);txt("badge",DEMO?"离线演示":data.user);if(!DEMO)$("badge").className="tag ok";
+ try{let data=await api("targets");targets=data.targets;if(embedded)viewer=data.user;else show("login",false);show("tabs",true);show("exit",!DEMO&&!embedded);txt("badge",DEMO?"离线演示":data.user);if(!DEMO)$("badge").className="tag ok";
  fill("target",targets,t=>[t.app,t.environment,t.site.toUpperCase()].join(" / "));tab(true);await load()
  }catch(e){warn(e)}
 }
-$("auth").onsubmit=async e=>{e.preventDefault();const btn=$("auth").querySelector("button");if(btn.disabled)return;
+if(!embedded)$("auth").onsubmit=async e=>{e.preventDefault();const btn=$("auth").querySelector("button");if(btn.disabled)return;
  btn.disabled=true;token=val("token").trim();$("token").value="";try{await start()}finally{btn.disabled=false}};
 $("exit").onclick=()=>location.reload();$("reload").onclick=load;$("target").onchange=load;$("vpc").onchange=net;
 $("image").onchange=compatible;$("subnet").onchange=compatible;$("request").oninput=e=>{if(e.target.tagName!=="SELECT")summary()};$("type").onchange=summary;$("key").onchange=summary;$("new").onclick=()=>{tab(true);load()};$("mine").onclick=$("refresh").onclick=()=>list();
-if(DEMO){txt("hint","仅模拟审批，不连接 AWS");txt("histHint","模拟审批流程，刷新页面会清空记录。");txt("subtitle","演示环境 · 可切换目标、镜像和子网，模拟提交及审批。");txt("send","模拟提交");start()}else{txt("badge","未登录");show("login",true)}
+if(embedded){txt("badge","正在核实 Appsmith 账号…");start()}
+else if(DEMO){txt("hint","仅模拟审批，不连接 AWS");txt("histHint","模拟审批流程，刷新页面会清空记录。");txt("subtitle","演示环境 · 可切换目标、镜像和子网，模拟提交及审批。");txt("send","模拟提交");start()}else{txt("badge","未登录");show("login",true)}
 </script></body></html>

@@ -37,6 +37,8 @@ live.setDefaultTimeout(4000);
 live.on("pageerror",e=>errors.push(String(e)));
 const host="https://ec2.example.invalid/";
 const parent="http://127.0.0.1:18899", wrong="http://127.0.0.1:18898";
+const ce="https://portal.example.invalid",prefix=ce+"/gitprobe-ec2/";
+let changed=false;
 const app=JSON.parse(fs.readFileSync("Appsmith-EC2.json","utf8"));
 assert.equal(app.pageList[0].unpublishedPage.layouts[0].dsl.children[0].source,"");
 const credential="X".repeat(43);
@@ -44,13 +46,27 @@ let submitted=null,calls=[],loseResponse=false,events=[];
 await live.clock.install();
 await live.route("**/*",async route=>{
  const req=route.request();
+ if(req.url()===ce+"/app")return route.fulfill({contentType:"text/html",body:
+  '<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe id="iframe-Ec2Request" src="/gitprobe-ec2/"></iframe>'});
+ if(req.url()===prefix)return route.fulfill({contentType:"text/html",
+  body:fs.readFileSync("form.html","utf8").replace(/<section id="login"[\s\S]*?<\/section>/,""),
+  headers:{"Content-Security-Policy":"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"}});
  if([parent+"/",wrong+"/"].includes(req.url()))return route.fulfill({contentType:"text/html",body:
   '<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe id="iframe-Ec2Request" src="'+host+'"></iframe>'});
  if(req.url()===host)return route.fulfill({contentType:"text/html",body:fs.readFileSync("form.html","utf8"),
   headers:{"Content-Security-Policy":"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors "+parent}});
  const endpoint=req.url().split("/api/v2/")[1];
  calls.push([req.method(),endpoint,req.headers()["authorization"]]);
- if(req.headers()["authorization"]!=="Bearer "+credential)return route.fulfill({status:401,json:{detail:"凭证无效"}});
+ const fromCE=req.url().startsWith(prefix);
+ if(fromCE){
+  const headers=await req.allHeaders();
+  assert.equal(headers.cookie,"SESSION=demo-session");
+  assert.equal(headers.authorization,undefined);
+  assert.equal(headers["x-gitprobe-ui"],"ec2");
+  if(endpoint!=="targets")assert.equal(headers["x-gitprobe-viewer"],"one@example.org");
+  if(req.method()==="POST")assert.equal(headers.origin,ce);
+  if(changed)return route.fulfill({status:403,json:{detail:"登录账号已变化，请刷新 Appsmith"}});
+ }else if(req.headers()["authorization"]!=="Bearer "+credential)return route.fulfill({status:401,json:{detail:"凭证无效"}});
  let payload={};
  if(endpoint==="targets")payload={user:"ops.hk",targets:[{id:"hk-test",app:"test",region:"ap-east-1",environment:"test",site:"hk",auto_merge:true}]};
  if(endpoint==="options/hk-test")payload={images:[{id:"ami-demo",arch:"arm64",minimum:10,label:"Test Linux"}],types:[{id:"t4g.micro",cpu:2,memory:1,arch:["arm64"],zones:["ap-east-1a"]}],keys:[{id:"test",fingerprint:"mock"}],networks:[{id:"test",label:"Test",groups:[{id:"sg-test",label:"ops"}],subnets:[{id:"subnet-test",zone:"ap-east-1a",label:"subnet",cidr:"10.0.0.0/24"}]}],max_disk:80,snapshot:"test"};
@@ -63,6 +79,7 @@ await live.route("**/*",async route=>{
    payload={id:submitted.id}
   } else payload=submitted?[submitted]:[]
  }
+ if(fromCE&&endpoint==="targets")payload.user="one@example.org";
  return route.fulfill({json:payload});
 });
 await live.goto(host);await live.fill("#token",credential);await live.click("#auth button");
@@ -100,5 +117,20 @@ await field("new").click();await field("optionsInfo").waitFor();
 const count=calls.length;await live.clock.fastForward(20000);
 assert.equal(calls.length,count);assert.equal(live.url(),parent+"/");assert.equal(live.context().pages().length,1);
 assert.deepEqual(errors,[]);console.log("OK: URL iframe, CSP rejects wrong parent, same-page login, retry, polling, no navigation");
+await live.context().addCookies([{name:"SESSION",value:"demo-session",httpOnly:true,secure:true,url:ce+"/"}]);
+await live.goto(ce+"/app");await field("optionsInfo").waitFor();
+assert.equal(await field("login").count(),0);assert.equal(await field("token").count(),0);
+assert.equal(await field("badge").textContent(),"one@example.org");
+assert.equal(await field("exit").isVisible(),false);
+await field("name").fill("hk-session-test");await field("reason").fill("在原应用内验证两人登录和申请记录隔离。");
+await frame.locator("#groups input").check();
+if(process.env.CE_PREVIEW)await live.screenshot({path:process.env.CE_PREVIEW,fullPage:true});
+await field("review").click();await field("dialog").waitFor();
+await field("send").click();await field("items").locator("a").waitFor();
+assert.equal(live.url(),ce+"/app");assert.equal(live.context().pages().length,1);
+changed=true;await field("refresh").click();await field("notice").waitFor();
+assert.equal(await field("items").textContent(),"");assert.equal(await field("token").count(),0);
+assert.match(await field("notice").textContent(),/登录账号已变化/);
+assert.deepEqual(errors,[]);console.log("OK: CE same-origin iframe, session only, no manual login, no redirect, identity switch clears history");
 }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

@@ -9,7 +9,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
+from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler, Request
 
 HERE = Path(__file__).resolve().parent
 APP = Path("/opt/gitprobe-ec2")
@@ -33,6 +33,7 @@ def hashes(files):
 
 def plan(old, args):
     c = json.loads(old["catalog.json"].decode("utf-8-sig"))
+    require("appsmith_session" not in c, "已经启用 Appsmith 会话模式，请使用 setup_session.py")
     require(c["repo"] == args.repo, "Gitea 仓库与 --repo 不一致")
     selected = [t for t in c["targets"] if t["policy"]["id"] == args.auto_merge]
     require(len(selected) == 1 and selected[0]["enabled"] is True, "找不到唯一已启用的指定目标")
@@ -91,14 +92,22 @@ def verify(files):
         origin = "http://127.0.0.1:" + str(cfg["appsmith_ssh_port"])
     op = build_opener(ProxyHandler({}), LocalOnly())
     base = "http://127.0.0.1:9182"
+    page = Request(base+"/")
+    expected = files["form.html"].replace(b"\r\n",b"\n")
+    if cfg.get("appsmith_session"):
+        origin = "'self'"
+        host = cfg["appsmith_session"]["origin"].split("://",1)[1]
+        page = Request(base+"/gitprobe-ec2/",headers={"Host":host})
+        head,tail=expected.split(b'<section id="login"',1)
+        expected=head+tail.split(b"</section>",1)[1]
     for _ in range(30):
         try:
             with op.open(base+"/health", timeout=2) as response:
                 require(json.load(response).get("ok") is True, "health")
-            with op.open(base+"/", timeout=2) as response:
+            with op.open(page, timeout=2) as response:
                 csp = response.headers.get("Content-Security-Policy", "")
                 require("frame-ancestors " + origin in [d.strip() for d in csp.split(";")], "CSP")
-                require(response.read().replace(b"\r\n", b"\n") == files["form.html"].replace(b"\r\n", b"\n"), "HTML")
+                require(response.read().replace(b"\r\n", b"\n") == expected, "HTML")
             print("OK 9182 /health、正式表单和 frame-ancestors", origin)
             return
         except (OSError, ValueError):
