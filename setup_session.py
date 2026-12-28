@@ -80,7 +80,9 @@ def prepare(cfg, args, port):
     origin=input("输入现在访问 Appsmith 的完整来源，如 https://加真实域名，不带 /app/ 路径\n").strip()
     if origin.lower().startswith("http://"):
         print("注意：HTTP 不加密登录会话，多人正式使用请在反向代理启用 HTTPS。")
-    print("输入完整授权名单，每行 Appsmith登录邮箱=唯一申请人标识。留空行结束。")
+    print("输入完整授权名单，每行 Appsmith登录邮箱=唯一申请人标识。必须包含等号，留空行结束。")
+    if rows[0]["policy"]["users"]:
+        print("例如 本人实际登录邮箱="+rows[0]["policy"]["users"][0]+"（仅限该标识的原授权人）")
     print("未列出的账号不再授权。不要输入密码、Cookie 或任何密钥。")
     entries=[]
     while True:
@@ -139,6 +141,7 @@ def main():
         print("准备完成，仅生成服务器上的待部署文件，未重启、未写入 Git 或 AWS。")
         print("计划中的控件 URL",cfg["appsmith_session"]["origin"]+"/gitprobe-ec2/")
         return
+    require((STAGE/"plan.json").is_file(),"缺少计划，先正确完成 --prepare，未执行安装")
     plan=json.loads((STAGE/"plan.json").read_bytes())
     cfg=plan["cfg"]
     sc=cfg["appsmith_session"]

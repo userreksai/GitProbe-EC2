@@ -1,0 +1,105 @@
+"""Port-switch tests use fake Docker and local fixtures. They never contact a host."""
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import switch_portal as sw
+
+
+class Portal(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base=Path(tmp.name)
+        self.d=self.base/"entry-123"
+        self.d.mkdir()
+        self.paths={k:self.base/k for k in sw.paths()}
+        self.enterContext(patch.object(sw,"paths",return_value=self.paths))
+        self.enterContext(patch.object(sw,"COMPOSE",self.paths["compose.yaml"]))
+        self.enterContext(patch.object(sw,"ACTIVE",self.base/"active"))
+        self.enterContext(patch("builtins.print"))
+        cfg={"repo":"lab/private","targets":[{"policy":{"users":["ops.hk"]}}]}
+        before={"catalog.json":json.dumps(cfg).encode(),"compose.yaml":b'ports:\n - "0.0.0.0:8890:80"\n',
+                "api.py":b"old","form.html":b"old html"}
+        for k,p in self.paths.items():
+            p.write_bytes(before[k])
+        self.old=sw.read_all()
+        updated={k:(sw.up.HERE/k).read_bytes() for k in sw.up.BASE}
+        self.origin="https://portal.example.org"
+        cfg.update(appsmith_session=dict(origin=self.origin,port=8890,users={"a@example.org":"ops.hk"}))
+        self.plan=dict(before=sw.up.hashes({k:v for k,v in before.items() if k!="compose.yaml"}),
+                       files=sw.up.hashes(updated),cfg=cfg,changed=False)
+        self.new,_=sw.make_candidate(self.old,copy.deepcopy(self.plan))
+        self.nginx=self.enterContext(patch.object(sw,"nginx"))
+        self.recreate=self.enterContext(patch.object(sw,"recreate"))
+        self.routes=self.enterContext(patch.object(sw,"check_routes"))
+        self.real_remove=sw.remove_own
+        self.remove=self.enterContext(patch.object(sw,"remove_own"))
+        self.health=self.enterContext(patch.object(sw,"wait_health"))
+        self.enterContext(patch.object(sw.up,"verify"))
+        self.enterContext(patch.object(sw.up.subprocess,"run"))
+        self.enterContext(patch.object(sw.session,"docker_port",side_effect=lambda:
+            8890 if sw.COMPOSE.read_bytes()==before["compose.yaml"] else 18890))
+
+    def test_ports(self):
+        for ip in ["","127.0.0.1:","0.0.0.0:"]:
+            data=("ports:\n  - "+ip+"8890:80\nvolumes:\n  - ./stacks:/appsmith-stacks\n").encode()
+            self.assertEqual(sw.move_port(data),data.replace((ip+"8890:80").encode(),b"127.0.0.1:18890:80"))
+        for data in [b" - 8890:81",b" - 8890:80\n - 8890:80",b" - 10.1.2.3:8890:80"]:
+            self.assertRaises(ValueError,sw.move_port,data)
+        cfg=sw.config(["127.0.0.1"],self.origin)
+        self.assertIn("listen 127.0.0.1:8890;",cfg)
+        self.assertNotIn("0.0.0.0",cfg)
+        self.assertIn("proxy_pass http://127.0.0.1:18890;",cfg)
+        self.assertIn("proxy_pass http://127.0.0.1:9182;",cfg)
+        self.assertIn("proxy_set_header Upgrade $http_upgrade;",cfg)
+        self.assertIn("proxy_set_header Host portal.example.org;",cfg)
+        probe=sw.config(["0.0.0.0"],self.origin,True)
+        self.assertIn("listen 127.0.0.1:18990;",probe)
+        self.assertIn("proxy_pass http://127.0.0.1:8890;",probe)
+        self.assertNotIn("listen 0.0.0.0",probe)
+
+    def test_drift_and_policy(self):
+        self.assertRaises(ValueError,sw.make_candidate,self.old,{**self.plan,"changed":True})
+        self.assertRaises(ValueError,sw.make_candidate,{**self.old,"api.py":b"admin change"},self.plan)
+        self.plan["cfg"]["targets"][0]["policy"]["users"].append("extra")
+        self.assertRaises(ValueError,sw.make_candidate,self.old,self.plan)
+        self.assertRaises(ValueError,sw.listen_addresses,[{"HostIp":"10.0.0.2","HostPort":"8890"}])
+        self.assertRaises(ValueError,sw.listen_addresses,[{"HostIp":"0.0.0.0","HostPort":"8888"}])
+
+    def test_switch_and_rollback(self):
+        sw.switch(self.d,self.old,self.new,self.origin,"image")
+        self.assertEqual(sw.read_all(),self.new)
+        self.assertEqual(json.loads(self.new["catalog.json"])["appsmith_session"]["port"],18890)
+        self.assertEqual(sw.ACTIVE.read_text(),self.d.name)
+        self.routes.assert_called_once_with(8890,self.origin,True)
+        sw.restore(self.d)
+        self.remove.assert_called_once_with(sw.FRONT,self.d.name)
+        self.assertFalse(sw.ACTIVE.exists())
+        self.assertEqual(sw.read_all(),self.old)
+
+    def test_health_failure(self):
+        self.routes.side_effect=RuntimeError("simulated unhealthy")
+        self.assertRaises(RuntimeError,sw.switch,self.d,self.old,self.new,self.origin,"image")
+        self.assertEqual(sw.read_all(),self.old)
+        self.assertFalse(sw.ACTIVE.exists())
+
+    def test_interruption(self):
+        self.nginx.side_effect=KeyboardInterrupt
+        self.assertRaises(KeyboardInterrupt,sw.switch,self.d,self.old,self.new,self.origin,"image")
+        self.assertEqual(sw.read_all(),self.old)
+        self.assertFalse(sw.ACTIVE.exists())
+
+    def test_never_overwrite_new_config(self):
+        sw.switch(self.d,self.old,self.new,self.origin,"image")
+        self.paths["catalog.json"].write_bytes(b"changed after rollout")
+        self.assertRaises(ValueError,sw.restore,self.d)
+        self.remove.assert_not_called()
+        self.assertTrue(sw.ACTIVE.exists())
+
+    def test_never_remove_unrelated_container(self):
+        with patch.object(sw,"exists",return_value=True), patch.object(sw,"run",return_value="unrelated") as cmd:
+            self.assertRaises(ValueError,self.real_remove,sw.FRONT,self.d.name)
+            self.assertEqual(cmd.call_count,1)
