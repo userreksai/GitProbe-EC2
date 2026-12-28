@@ -79,6 +79,32 @@ class Flow(unittest.TestCase):
             ses.return_value.client.return_value.get_caller_identity.return_value={"Account":"000000000001"}
             self.assertRaises(policy.Denied,common.session,self.t,"query")
 
+    def test_single_ancestor(self):
+        def root(https, port):
+            self.cfg.update(appsmith=https, appsmith_ssh_port=port)
+            (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+            return self.client.get("/")
+        for origin,port,want in [(None,None,"'none'"), (None,18899,"http://127.0.0.1:18899"),
+                                 ("https://app.lan",None,"https://app.lan")]:
+            page=root(origin,port)
+            self.assertEqual(page.status_code,200)
+            self.assertIn("frame-ancestors "+want, page.headers["content-security-policy"].split("; "))
+            self.assertEqual(page.headers["cache-control"],"no-store")
+        for origin,port in [("http://app.lan",None),("https://app.lan",18899),(None,True),
+                            (None,65536),(None,443),(None,"18899 *")]:
+            self.assertEqual(root(origin,port).status_code,409)
+
+    def test_merge_mode_and_repeat(self):
+        self.assertEqual(self.client.post("/api/v2/preview",json=self.body).status_code,200)
+        self.assertEqual(self.client.post(self.url,json=self.body,headers={"Expected-Merge":"auto"}).status_code,409)
+        self.assertEqual(self.client.get(self.url).json(),[])
+        self.t["auto_merge"]=True
+        (common.ROOT/"catalog.json").write_bytes(policy.encode(self.cfg))
+        self.assertEqual(self.client.post(self.url,json=self.body,headers={"Expected-Merge":"manual"}).status_code,409)
+        replies=[self.client.post(self.url,json=self.body,headers={"Expected-Merge":"auto"}).json()["id"] for _ in range(2)]
+        self.assertEqual(replies[0],replies[1])
+        self.assertEqual([x["stage"] for x in self.client.get(self.url).json()],["auto_pending"])
+
     def test_tampering(self):
         for values in [dict(role="admin"),dict(account="123"),dict(user_data="oops"),dict(subnet="wrong"),dict(groups=[G,G]),
                        dict(groups=["unknown"]),dict(vpc="wrong"),dict(image="ami-bad"),dict(type="t4g.micro"),
@@ -162,6 +188,7 @@ class Flow(unittest.TestCase):
         with patch.object(upload,"session",return_value=self.aws),patch.object(api.requests,"post",send):
             self.assertTrue(api.cycle())
         self.ec2.put_object.assert_called_once()
+        self.assertEqual(self.client.get(self.url).json()[0]["version"],"v12")
         args=self.ec2.put_object.call_args.kwargs
         self.assertEqual(args["Key"],"ec2/source.zip")
         self.assertEqual(args["ExpectedBucketOwner"],self.p["account"])

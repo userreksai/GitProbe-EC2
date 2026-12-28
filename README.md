@@ -88,7 +88,39 @@ sudo python3 -B prepare_catalog.py --repo OWNER/REPO --bot git-ec2-bot --user op
 - `true` 表示自动合并。仓库须启用合并请求和创建合并提交，允许写机器人合并到 main。只处理新申请产生的同仓库 PR。校验机器人、分支、单次提交、唯一新增的申请文件及内容后，按固定 head_commit_id 普通合并，不强制合并。服务主动回读合并结果，自动模式不需要 Webhook。读取机器人再次核对合并提交与原始工单，只将 request.json 打包上传到专用 S3 桶的 ec2/source.zip。不会扫描或投递无关的 main 推送。没有分支保护时，有写权限的成员仍能在平台之外直接修改 main。
 - `false` 或省略时保持人工模式。建议保护 main 并限制合并人员。仅向 Gitea 开放 /internal/gitea，使用独立的 Webhook Secret，事件为 Pull Request。旧工单仍按原模式执行，关闭自动模式会阻止未完成的自动合并或投递。
 
-自动模式的顺序为 auto_pending → merging → delivering → queued → planning → approval。前端显示 queued 代表已记录 S3 对象版本，仍须核对 EventBridge 和 CodePipeline。此开关不会取消 AWS Review，也不会开启 EnableApply。只读的 9184 和旧 Appsmith 核对页不能提交 PR，需使用 9182 对应的 HTTPS 正式页面。若 Iframe 沙箱阻止授权请求，可从 Appsmith 打开新标签使用正式站点。
+自动模式的顺序为 auto_pending → merging → delivering → queued → planning → approval。前端显示 queued 代表已记录 S3 对象版本，仍须核对 EventBridge 和 CodePipeline。此开关不会取消 AWS Review，也不会开启 EnableApply。只读的 9184 和旧 Appsmith 核对页不能提交 PR。
+
+## 在已有 Page1 原地升级 Ec2Request
+
+适用于已经绑定正式目标且 9182、9183 均 active 的主机。保留现有私有应用、页面和 Iframe。无需再次运行 install.sh、deploy.sh 或导入 Appsmith-EC2.json。正式表单直接在控件中展示，个人凭证只输入在该表单内。旧表单中的未提交数据不会迁移。
+
+### ECS
+
+检查已有 HTTPS 申请域名将根路径和 /api/v2/ 原样转发给本机 9182，保留 Authorization、Idempotency-Key 和 Expected-Merge。无需向外开放内部接口或 9183。保持 AWS EnableApply=false 做首单联调。
+
+以下命令从本机安装读取并核对现有配置。--repo 填实际的 Gitea 申请仓库全名，注意大小写。--auto-merge 仅为指定已启用目标的新申请开启自动合并。命令默认只预检，末尾加 --install 才写入，选择空闲时段操作。
+
+```bash
+cd /opt/GitProbe-EC2
+sudo git pull --ff-only
+read -r -p 'Gitea 申请仓库全名 OWNER/REPO ' repo
+sudo python3 -B upgrade_appsmith.py --ssh-port 18899 --auto-merge hk-test --repo "$repo"
+sudo python3 -B upgrade_appsmith.py --ssh-port 18899 --auto-merge hk-test --repo "$repo" --install
+sudo docker compose -f /opt/gitprobe-appsmith/compose.yaml port appsmith 80
+```
+
+仅单机联调使用 --ssh-port。它设置 catalog.json 的 appsmith_ssh_port 并将 appsmith 置为 null，只允许指定的 127.0.0.1 来源。浏览器来源校验不能证明 SSH 身份，请在可信电脑上保持隧道运行。多人使用时将两条命令的 --ssh-port 18899 都改成 --origin 加实际受信的 Appsmith HTTPS 来源，包含非默认端口，不带路径和结尾斜线。两种模式互斥。--origin 会清除 appsmith_ssh_port。
+
+脚本识别 4522f92、214ac3a 的标准安装，核对安装文件后将 api.py、form.html、catalog.json 备份到 /var/backups/gitprobe-ec2-appsmith 下。仅重启 gitprobe-ec2.service，核对健康状态、表单和 CSP 头。失败会尝试恢复。记录终端输出的回滚命令。遇到自定义版本或回滚前文件已有其他变动，先检查差异。回滚不会撤回已经提交的申请、PR 或 AWS 操作。
+
+### 浏览器与 Appsmith
+
+1. 使用 SSH 模式时，按 docker compose 输出填写远端端口。在客户端执行 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18899:127.0.0.1:8899 USER@ECS，示例远端端口为 8899。浏览器用 http://127.0.0.1:18899 打开原 Appsmith，不能换成 localhost。另需从这台电脑直接访问内网 HTTPS 申请站点。若采用 Appsmith HTTPS 来源可省略 SSH。
+2. 保存原 Ec2Request 的 URL、srcDoc、事件和旧查询的运行设置。进入原应用的 Page1 → UI → Ec2Request，清空 srcDoc 和旧 onMessageReceived 事件。URL 只填真实的 HTTPS 申请根地址，含末尾斜线。保留控件名和页面。原来专用的 GetPilotVpcs 和 GetEc2Options 可改为 Manual。
+3. 点 Preview，预期同一 Iframe 显示登录资源申请服务。白屏时检查申请域名根页面的 Content-Security-Policy frame-ancestors、冲突的 X-Frame-Options 或父页面 frame-src。不要全局关闭安全策略。
+4. 已有个人凭证可以复用。首次签发在 ECS 私密终端执行 sudo python3 -B /opt/gitprobe-ec2/admin.py issue ops.hk --days 1，用户名换为已授权的本人。重新签发会使原凭证失效。不可把凭证放在 URL、JS、数据源或 Git 中。
+5. 在控件内登录，核对目标、授权资源和 Gitea 自动合并提示。首次点核对申请后返回修改，仅验证查询与预览。确认正常再 Deploy。
+6. 确认提交会生成真实申请。我的申请在有处理中记录时每 15 秒刷新，显示 PR、合并提交、S3 版本与流水线执行 ID。首次验证到 AWS Review 即可，核对请求和计划后由审批人拒绝测试单。批准上线需单独核对 EnableApply 与成本。
 
 ## 本地测试
 

@@ -36,13 +36,18 @@ const live=await browser.newPage();
 live.setDefaultTimeout(4000);
 live.on("pageerror",e=>errors.push(String(e)));
 const host="https://ec2.example.invalid/";
+const parent="http://127.0.0.1:18899", wrong="http://127.0.0.1:18898";
 const app=JSON.parse(fs.readFileSync("Appsmith-EC2.json","utf8"));
 assert.equal(app.pageList[0].unpublishedPage.layouts[0].dsl.children[0].source,"");
 const credential="X".repeat(43);
-let submitted=null,calls=[];
+let submitted=null,calls=[],loseResponse=false,events=[];
+await live.clock.install();
 await live.route("**/*",async route=>{
  const req=route.request();
- if(req.url()===host)return route.fulfill({contentType:"text/html",body:fs.readFileSync("form.html","utf8")});
+ if([parent+"/",wrong+"/"].includes(req.url()))return route.fulfill({contentType:"text/html",body:
+  '<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe id="iframe-Ec2Request" src="'+host+'"></iframe>'});
+ if(req.url()===host)return route.fulfill({contentType:"text/html",body:fs.readFileSync("form.html","utf8"),
+  headers:{"Content-Security-Policy":"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors "+parent}});
  const endpoint=req.url().split("/api/v2/")[1];
  calls.push([req.method(),endpoint,req.headers()["authorization"]]);
  if(req.headers()["authorization"]!=="Bearer "+credential)return route.fulfill({status:401,json:{detail:"凭证无效"}});
@@ -50,8 +55,13 @@ await live.route("**/*",async route=>{
  if(endpoint==="targets")payload={user:"ops.hk",targets:[{id:"hk-test",app:"test",region:"ap-east-1",environment:"test",site:"hk",auto_merge:true}]};
  if(endpoint==="options/hk-test")payload={images:[{id:"ami-demo",arch:"arm64",minimum:10,label:"Test Linux"}],types:[{id:"t4g.micro",cpu:2,memory:1,arch:["arm64"],zones:["ap-east-1a"]}],keys:[{id:"test",fingerprint:"mock"}],networks:[{id:"test",label:"Test",groups:[{id:"sg-test",label:"ops"}],subnets:[{id:"subnet-test",zone:"ap-east-1a",label:"subnet",cidr:"10.0.0.0/24"}]}],max_disk:80,snapshot:"test"};
  if(endpoint==="requests"){
-  if(req.method()==="POST"){submitted={...req.postDataJSON(),id:req.headers()["idempotency-key"],stage:"review",pr:12,url:"https://git.example.invalid/pulls/12",created:1700000000};payload={id:submitted.id}}
-  else payload=[submitted]
+  if(req.method()==="POST"){
+   assert.equal(req.headers()["expected-merge"],"auto");
+   events.push(req.headers()["idempotency-key"]);
+   submitted={...req.postDataJSON(),id:events.at(-1),stage:"merging",pr:12,url:"https://git.example.invalid/pulls/12",created:1700000000};
+   if(loseResponse){loseResponse=false;return route.abort()}
+   payload={id:submitted.id}
+  } else payload=submitted?[submitted]:[]
  }
  return route.fulfill({json:payload});
 });
@@ -63,5 +73,32 @@ assert.match(submitted.id,/^[a-f0-9]{32}$/);
 assert.equal(submitted.params.type,"t4g.micro");assert(!JSON.stringify(submitted).includes(credential));
 assert.deepEqual(calls.map(x=>x.slice(0,2)),[["GET","targets"],["GET","options/hk-test"],["POST","preview"],["POST","requests"],["GET","requests"]]);
 assert.deepEqual(errors,[]);console.log("OK: live form with intercepted API, personal login, preview, idempotent POST, PR link");
+await live.goto(wrong+"/");
+assert.equal(await live.frameLocator("iframe").locator("#token").count(),0);
+await live.goto(parent+"/");
+const frame=live.frameLocator("#iframe-Ec2Request"),field=id=>frame.locator("#"+id);
+await field("token").fill(credential);await frame.locator("#auth button").click();
+await field("optionsInfo").waitFor();assert.match(await field("optionsInfo").textContent(),/hk-test/);
+await field("name").fill("hk-ec2-check-01");await field("reason").fill("验证 EC2 申请、合并与投递流程，首单在 AWS 审批时拒绝。");
+await frame.locator("#groups input").check();
+if(process.env.EMBED_PREVIEW){
+ await live.setViewportSize({width:1210,height:1450});await live.screenshot({path:process.env.EMBED_PREVIEW});
+}
+await field("review").click();await field("dialog").waitFor();assert.equal(events.length,1);
+loseResponse=true;
+await field("send").click();await field("error").waitFor();
+await field("send").click();await field("items").locator("a").waitFor();
+assert.equal(events.length,3);assert.equal(events[1],events[2]);assert.notEqual(events[1],events[0]);
+assert.ok((await field("receipt").textContent()).includes(submitted.id));
+await frame.locator("details summary").click();
+Object.assign(submitted,{stage:"approval",sha:"1".repeat(40),version:"v12",execution:"demo-execution"});
+await live.clock.fastForward(16000);
+await frame.getByText("待 AWS 审批").waitFor();
+assert.match(await field("items").textContent(),/v12/);
+assert.ok(await frame.locator("details").evaluate(x=>x.open));
+await field("new").click();await field("optionsInfo").waitFor();
+const count=calls.length;await live.clock.fastForward(20000);
+assert.equal(calls.length,count);assert.equal(live.url(),parent+"/");assert.equal(live.context().pages().length,1);
+assert.deepEqual(errors,[]);console.log("OK: URL iframe, CSP rejects wrong parent, same-page login, retry, polling, no navigation");
 }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

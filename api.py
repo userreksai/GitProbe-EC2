@@ -309,9 +309,17 @@ async def fail(req,exc):
 @app.get("/")
 def index():
     html=(Path(__file__).parent/"form.html").read_text(encoding="utf8")
-    origin=settings().get("appsmith") or "'none'"
-    return HTMLResponse(html,headers={"Content-Security-Policy":
-        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors "+origin})
+    cfg=settings()
+    origin=cfg.get("appsmith") or "'none'"
+    # Optional single-user tunnel. Never allow an arbitrary HTTP host or wildcard.
+    port=cfg.get("appsmith_ssh_port")
+    if port is not None:
+        require(not cfg.get("appsmith") and type(port) is int and 1024<=port<=65535,
+                "请选择一个 Appsmith HTTPS 来源或单个本机转发端口")
+        origin=f"http://127.0.0.1:{port}"
+    return HTMLResponse(html,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer",
+        "Content-Security-Policy":"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors "+origin})
 
 
 @app.get("/health")
@@ -343,7 +351,8 @@ def preview(data:dict,user=Depends(current)):
 
 
 @app.post("/api/v2/requests")
-def create(data:dict,idempotency_key:str=Header(),user=Depends(current)):
+def create(data:dict,idempotency_key:str=Header(),user=Depends(current),
+           expected_merge:str|None=Header(default=None)):
     require(matches("[0-9a-f]{32}",idempotency_key))
     def existing(c):
         old=c.execute("SELECT * FROM jobs WHERE owner=? AND idem=?",(user,idempotency_key)).fetchone()
@@ -356,6 +365,9 @@ def create(data:dict,idempotency_key:str=Header(),user=Depends(current)):
     if saved:
         return saved
     t,_=inspect(data,user)
+    if expected_merge is not None:
+        require(expected_merge==("auto" if t.get("auto_merge") else "manual"),
+                "合并方式已变化，请重新登录并核对申请")
     r=dict(**data,id=uuid.uuid4().hex,user=user,created=int(time.time()),policy=digest(t["policy"]),action="ec2.create.v1")
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -380,5 +392,6 @@ def history(user=Depends(current)):
         c=settings()
         items.append(dict(id=r["id"],created=ticket["created"],target=ticket["target"],params=ticket["params"],
             stage=r["stage"],pr=r["pr"],url=c["gitea"]+"/"+c["repo"]+"/pulls/"+str(r["pr"]) if r["pr"] else "",
-            execution=r["execution"],sha=r["sha"],result=json.loads(r["result"] or "null"),error=r["err"]))
+            execution=r["execution"],sha=r["sha"],version=r["version"],
+            result=json.loads(r["result"] or "null"),error=r["err"]))
     return items
