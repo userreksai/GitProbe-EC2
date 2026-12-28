@@ -64,7 +64,7 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div id="fields" hidden style="margin-top:16px">
 <section><h2><span>02</span>镜像与规格</h2>
 <div class="grid"><label>操作系统与镜像<select id="image" required></select><small id="ami"></small></label>
-<label>实例类型<select id="type" required></select><small id="spec"></small></label>
+<div><label>实例类型<select id="type" required></select><small id="spec"></small></label><input id="typeFilter" type="search" aria-label="筛选实例类型" placeholder="筛选规格，例如 t3." style="margin-top:6px" hidden></div>
 <label class="full">登录密钥对<select id="key" required></select><small id="finger"></small></label></div></section>
 <section><h2><span>03</span>网络与安全</h2>
 <div class="grid"><label>虚拟私有云 VPC<select id="vpc" required></select><small id="vpcid"></small></label>
@@ -130,7 +130,7 @@ function summary(){
 }
 function compatible(){
  txt("ami",image().id);txt("subid",subnet().id+"　"+subnet().cidr);
- fill("type",inv.types.filter(x=>x.arch.includes(image().arch)&&x.zones.includes(subnet().zone)),x=>x.id+" · "+x.cpu+" vCPU / "+x.memory+" GiB",true);
+ fill("type",inv.types.filter(x=>x.arch.includes(image().arch)&&x.zones.includes(subnet().zone)&&x.id.includes(val("typeFilter").trim().toLowerCase())),x=>x.id+" · "+x.cpu+" vCPU / "+x.memory+" GiB",true);
  let disk=$("disk");disk.min=image().minimum;disk.max=inv.max_disk;if(!disk.value||+disk.value<+disk.min)disk.value=Math.min(+disk.max,Math.max(20,+disk.min));
  txt("limit",disk.min+" – "+disk.max+" GiB");summary();
 }
@@ -148,7 +148,9 @@ async function load(){
  if(!DEMO)txt("hint",t.auto_merge?"提交后自动合并并投递 AWS":"提交后等待 Gitea 审核");
  txt("region","AWS　·　"+t.region);show("busy",true);
  try{let data=await api("options/"+t.id);if(stamp!==s)return;
- inv=data;fill("image",inv.images,x=>x.label+" · "+x.arch);fill("vpc",inv.networks,x=>x.label);fill("key",inv.keys,x=>x.id);
+ inv=data;fill("image",inv.images,x=>x.label+" · "+x.arch);fill("vpc",inv.networks,x=>x.label);
+ for(const n of inv.skipped||[])$("vpc").append(Object.assign(new Option(n.label+" · "+n.id+" · "+n.why,n.id),{disabled:true}));
+ $("typeFilter").value="";show("typeFilter",inv.types.length>20);fill("key",inv.keys,x=>x.id);
  $("disk").value="";net();show("fields",true);$("review").disabled=false;
  if(!DEMO){
   $("optionsInfo").replaceChildren(el("b",t.id+" · 已授权资源"),
@@ -168,8 +170,8 @@ $("request").onsubmit=async e=>{
  e.preventDefault();if(!inv||locked)return;warn();let b=value(),d=b.params;
  if(d.reason.length<10||!d.groups.length||d.groups.length>5)return warn(Error("用途至少 10 个字，并选择 1–5 个安全组。"));
  $("review").disabled=true;locked=true;
- try{await api("preview",b);if(!inv||JSON.stringify(b)!==JSON.stringify(value()))throw Error("表单已变更，请重新核对。");
- submission=b;expectedMerge=selected(targets,"target").auto_merge?"auto":"manual";
+ try{const checked=await api("preview",b);if(!inv||JSON.stringify(b)!==JSON.stringify(value()))throw Error("表单已变更，请重新核对。");
+ submission=checked.snapshot?{...b,params:{...b.params,snapshot:checked.snapshot}}:b;expectedMerge=selected(targets,"target").auto_merge?"auto":"manual";
  if(JSON.stringify(b)!==previous){idem=uuid();previous=JSON.stringify(b)}
  details($("details"),b);show("error",false);txt("warning",DEMO?"演示数据仅在当前页面中有效，不会提交到 Gitea 或 AWS。":
    (selected(targets,"target").auto_merge?"此申请将自动合并到 main 并投递 AWS。":"此申请需要 Gitea 审核。")+"流水线可能产生费用，创建实例仍需 AWS 审批。");
@@ -229,6 +231,7 @@ async function start(){
 if(!embedded)$("auth").onsubmit=async e=>{e.preventDefault();const btn=$("auth").querySelector("button");if(btn.disabled)return;
  btn.disabled=true;token=val("token").trim();$("token").value="";try{await start()}finally{btn.disabled=false}};
 $("exit").onclick=()=>location.reload();$("reload").onclick=load;$("target").onchange=load;$("vpc").onchange=net;
+$("typeFilter").oninput=e=>{e.stopPropagation();compatible()};$("typeFilter").onkeydown=e=>{if(e.key==="Enter")e.preventDefault()};
 $("image").onchange=compatible;$("subnet").onchange=compatible;$("request").oninput=e=>{if(e.target.tagName!=="SELECT")summary()};$("type").onchange=summary;$("key").onchange=summary;$("new").onclick=()=>{tab(true);load()};$("mine").onclick=$("refresh").onclick=()=>list();
 if(embedded){txt("badge","正在核实 Appsmith 账号…");start()}
 else if(DEMO){txt("hint","仅模拟审批，不连接 AWS");txt("histHint","模拟审批流程，刷新页面会清空记录。");txt("subtitle","演示环境 · 可切换目标、镜像和子网，模拟提交及审批。");txt("send","模拟提交");start()}else{txt("badge","未登录");show("login",true)}

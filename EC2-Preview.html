@@ -30,6 +30,9 @@ aside button{width:100%;margin:18px 0 8px;padding:12px}aside small{display:block
 li b{border:1px solid #c9d3df;border-radius:50%;display:grid;place-items:center;width:21px;height:21px;font-size:11px}li:first-child b{background:#006c66;color:white;border-color:#006c66}
 .line{justify-content:space-between;flex-wrap:wrap}.link{background:none;padding:0;border:0;color:#006c66;font-size:13px}
 #login{max-width:450px;margin:8vh auto}#login p{margin-bottom:20px}#login button{width:100%;margin-top:16px}
+#optionsInfo,#receipt{border:1px solid #c4e5e2;background:#effaf8;color:#145b56;padding:13px 16px;border-radius:10px;margin:0 0 18px;overflow-wrap:anywhere}
+#optionsInfo b{margin-right:16px}#optionsInfo span{display:inline-block;margin-right:16px}
+#items section[data-recent]{border-color:#6abcb4}#items code{overflow-wrap:anywhere}
 [hidden]{display:none!important}dialog{width:min(92vw,490px);padding:26px;color:inherit;max-height:90vh}dialog::backdrop{background:#10233e72}
 dialog .line{justify-content:flex-end;margin-top:22px}.alert{background:#fff1e9;border:1px solid #ffc8ad;border-radius:8px;color:#9f3a18;margin:16px 0;padding:12px;overflow-wrap:anywhere}
 a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .tag{margin-left:10px}details{margin-top:12px}summary{cursor:pointer;color:var(--teal)}details dl{margin:16px 0;max-width:560px}#busy{padding:30px;text-align:center}
@@ -43,11 +46,12 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div class="right"><span id="badge" class="tag">离线演示</span><button id="exit" class="link" hidden>退出</button></div></div></nav>
 <main>
 <div id="notice" role="alert" class="alert" hidden></div>
-<section id="login" hidden><h2>登录资源申请服务</h2><p>使用管理员签发的个人申请凭证。凭证只保留在当前页面内存中。</p>
+<section id="login" hidden><h2>登录资源申请服务</h2><p>输入管理员签发的个人申请凭证，在本页申请 EC2 和查看进度。凭证只保留在当前页面内存中。</p>
 <form id="auth"><label>个人申请凭证<input id="token" type="password" required autocomplete="off" placeholder="请勿输入 AWS 密钥或 Gitea 令牌"></label>
 <button class="primary">进入申请页</button></form></section>
 <div id="entry" hidden>
 <div class="title"><div><h1>申请 EC2 实例</h1><p id="subtitle">选择部署目标后，系统会加载允许使用的 AWS 资源。</p></div><button id="reload">↻　刷新资源</button></div>
+<div id="optionsInfo" hidden role="status"></div>
 <div class="layout">
 <form id="request">
 <section><h2><span>01</span>申请信息</h2>
@@ -60,7 +64,7 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div id="fields" hidden style="margin-top:16px">
 <section><h2><span>02</span>镜像与规格</h2>
 <div class="grid"><label>操作系统与镜像<select id="image" required></select><small id="ami"></small></label>
-<label>实例类型<select id="type" required></select><small id="spec"></small></label>
+<div><label>实例类型<select id="type" required></select><small id="spec"></small></label><input id="typeFilter" type="search" aria-label="筛选实例类型" placeholder="筛选规格，例如 t3." style="margin-top:6px" hidden></div>
 <label class="full">登录密钥对<select id="key" required></select><small id="finger"></small></label></div></section>
 <section><h2><span>03</span>网络与安全</h2>
 <div class="grid"><label>虚拟私有云 VPC<select id="vpc" required></select><small id="vpcid"></small></label>
@@ -73,9 +77,9 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div class="note">仅分配私有 IPv4 地址，强制使用 IMDSv2。实例和加密系统盘按实际使用计费。</div>
 <button id="review" class="primary" form="request" disabled>核对申请　→</button>
 <small id="hint">提交后进入审批流程</small>
-<div class="flow"><strong>审批与交付</strong><ol><li><b>1</b>填写申请并校验资源</li><li><b>2</b>Gitea 合并审核</li><li><b>3</b>生成 Terraform 计划</li><li><b>4</b>AWS 人工审批</li><li><b>5</b>执行计划并回填结果</li></ol></div>
+<div class="flow"><strong>审批与交付</strong><ol><li><b>1</b>填写申请并校验资源</li><li><b>2</b><span id="mergeStep">Gitea 合并审核</span></li><li><b>3</b>生成 Terraform 计划</li><li><b>4</b>AWS 人工审批</li><li><b>5</b>执行计划并回填结果</li></ol></div>
 </aside></div></div>
-<div id="history" hidden><div class="title"><div><h1>我的申请</h1><p id="histHint">仅展示本人有权限查看的最近 100 条申请。</p></div><button id="refresh">↻　刷新状态</button></div><article id="items"></article></div>
+<div id="history" hidden><div class="title"><div><h1>我的申请</h1><p id="histHint">仅展示本人有权限查看的最近 100 条申请。</p></div><button id="refresh">↻　刷新状态</button></div><div id="receipt" role="status" hidden></div><article id="items"></article></div>
 </main>
 <dialog id="dialog"><h2>核对 EC2 申请</h2><div id="details"></div><div id="warning" class="note"></div><div class="alert" id="error" role="alert" hidden></div><div class="line"><button id="cancel">返回修改</button><button class="primary" id="send">确认提交</button></div></dialog>
 <script>
@@ -102,16 +106,28 @@ function mock(path,b,key){
  networks:[network(1),network(2)],keys:[{id:site+"-ops-demo",fingerprint:"DEMO • 27:cf:36:8d:14:92"}],max_disk:site==="hk"?100:60,snapshot:"offline"};
 }
 
+const embedded=!DEMO&&!document.getElementById("login");
+let viewer="";
 const $=id=>document.getElementById(id), show=(id,v)=>$(id).hidden=!v, txt=(id,v)=>$(id).textContent=v;
 const val=id=>$(id).value, el=(tag,s)=>{let n=document.createElement(tag); n.textContent=s;return n};
 let token="",targets=[],inv=null,stamp=0,submission,locked=false,records=[],idem=null,previous=null;
+let pollTimer,historySeq=0,lastId="",expectedMerge;
 const stages={pending:"创建 PR 中",review:"待 Gitea 审核",closed:"PR 已关闭",await_hook:"等待合并通知",queued:"等待流水线",planning:"生成计划中",approval:"待 AWS 审批",applying:"执行中",done:"已交付",failed:"流水线失败",review_failed:"审批未通过或超时",blocked:"已阻止"};
+Object.assign(stages,{auto_pending:"创建自动合并申请",merging:"核对并合并 PR",delivering:"核对合并结果并投递 AWS"});
 const uuid=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");
 function warn(e){show("notice",!!e);txt("notice",e?e.message:"");if(e)$("notice").scrollIntoView({block:"center"})}
 async function api(path,body,key){
  if(DEMO)return mock(path,body,key);
- let r=await fetch("/api/v2/"+path,{method:body?"POST":"GET",cache:"no-store",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json",...(key?{"Idempotency-Key":key}:{})},body:body?JSON.stringify(body):undefined});
- if(r.status===401){token="";show("login",true);for(let k of ["entry","tabs","history","exit"])show(k,false);if($("dialog").open)$("dialog").close();txt("badge","未登录")}
+ const session=token;
+ const auth=embedded?{"X-GitProbe-UI":"ec2","X-GitProbe-Viewer":viewer}:{Authorization:"Bearer "+session};
+ let r=await fetch((embedded?"/gitprobe-ec2":"")+"/api/v2/"+path,{method:body?"POST":"GET",cache:"no-store",redirect:"error",credentials:embedded?"same-origin":"omit",
+  headers:{...auth,"Content-Type":"application/json",...(key?{"Idempotency-Key":key,"Expected-Merge":expectedMerge}:{})},body:body?JSON.stringify(body):undefined});
+ if(session!==token)throw Error("登录状态已变化，请刷新页面");
+ if(r.status===401||(embedded&&r.status===403)){
+  token="";clearTimeout(pollTimer);lastId="";idem=previous=submission=inv=null;
+  $("request").reset();$("items").replaceChildren();$("details").replaceChildren();show("receipt",false);
+  if(!embedded)show("login",true);for(let k of ["entry","tabs","history","exit"])show(k,false);if($("dialog").open)$("dialog").close();txt("badge",embedded?"请核对 Appsmith 登录与授权":"未登录")
+ }
  let data=await r.json().catch(()=>({}));
  if(!r.ok)throw Error(typeof data.detail==="string"?data.detail:"请求失败，请检查连接并重试");
  return data;
@@ -135,7 +151,7 @@ function summary(){
 }
 function compatible(){
  txt("ami",image().id);txt("subid",subnet().id+"　"+subnet().cidr);
- fill("type",inv.types.filter(x=>x.arch.includes(image().arch)&&x.zones.includes(subnet().zone)),x=>x.id+" · "+x.cpu+" vCPU / "+x.memory+" GiB",true);
+ fill("type",inv.types.filter(x=>x.arch.includes(image().arch)&&x.zones.includes(subnet().zone)&&x.id.includes(val("typeFilter").trim().toLowerCase())),x=>x.id+" · "+x.cpu+" vCPU / "+x.memory+" GiB",true);
  let disk=$("disk");disk.min=image().minimum;disk.max=inv.max_disk;if(!disk.value||+disk.value<+disk.min)disk.value=Math.min(+disk.max,Math.max(20,+disk.min));
  txt("limit",disk.min+" – "+disk.max+" GiB");summary();
 }
@@ -147,12 +163,21 @@ function net(){
 }
 async function load(){
  const s=++stamp,t=selected(targets,"target");
- warn();inv=null;$("summary").replaceChildren();show("fields",false);$("review").disabled=true;
+ warn();inv=null;$("summary").replaceChildren();show("fields",false);show("optionsInfo",false);$("review").disabled=true;
  if(!t){warn(Error("暂无已授权的部署目标，请联系管理员"));return}
+ txt("mergeStep",t.auto_merge?"Gitea 自动合并":"Gitea 合并审核");
+ if(!DEMO)txt("hint",t.auto_merge?"提交后自动合并并投递 AWS":"提交后等待 Gitea 审核");
  txt("region","AWS　·　"+t.region);show("busy",true);
  try{let data=await api("options/"+t.id);if(stamp!==s)return;
- inv=data;fill("image",inv.images,x=>x.label+" · "+x.arch);fill("vpc",inv.networks,x=>x.label);fill("key",inv.keys,x=>x.id);
+ inv=data;fill("image",inv.images,x=>x.label+" · "+x.arch);fill("vpc",inv.networks,x=>x.label);
+ for(const n of inv.skipped||[])$("vpc").append(Object.assign(new Option(n.label+" · "+n.id+" · "+n.why,n.id),{disabled:true}));
+ $("typeFilter").value="";show("typeFilter",inv.types.length>20);fill("key",inv.keys,x=>x.id);
  $("disk").value="";net();show("fields",true);$("review").disabled=false;
+ if(!DEMO){
+  $("optionsInfo").replaceChildren(el("b",t.id+" · 已授权资源"),
+   ...[[inv.networks,"VPC"],[inv.keys,"密钥对"],[inv.images,"镜像"],[inv.types,"规格"]].map(([rows,label])=>el("span",rows.length+" 个"+label)));
+  show("optionsInfo",true)
+ }
  }catch(e){if(stamp===s)warn(e)}finally{if(stamp===s)show("busy",false)}
 }
 function details(node,b){
@@ -166,42 +191,69 @@ $("request").onsubmit=async e=>{
  e.preventDefault();if(!inv||locked)return;warn();let b=value(),d=b.params;
  if(d.reason.length<10||!d.groups.length||d.groups.length>5)return warn(Error("用途至少 10 个字，并选择 1–5 个安全组。"));
  $("review").disabled=true;locked=true;
- try{await api("preview",b);if(!inv||JSON.stringify(b)!==JSON.stringify(value()))throw Error("表单已变更，请重新核对。");
- submission=b;if(JSON.stringify(b)!==previous){idem=uuid();previous=JSON.stringify(b)}
- details($("details"),b);show("error",false);txt("warning",DEMO?"演示数据仅在当前页面中有效，不会提交到 Gitea 或 AWS。":"提交将创建 Gitea 审核单。AWS 审批通过并执行后会产生费用。");
+ try{const checked=await api("preview",b);if(!inv||JSON.stringify(b)!==JSON.stringify(value()))throw Error("表单已变更，请重新核对。");
+ submission=checked.snapshot?{...b,params:{...b.params,snapshot:checked.snapshot}}:b;expectedMerge=selected(targets,"target").auto_merge?"auto":"manual";
+ if(JSON.stringify(b)!==previous){idem=uuid();previous=JSON.stringify(b)}
+ details($("details"),b);show("error",false);txt("warning",DEMO?"演示数据仅在当前页面中有效，不会提交到 Gitea 或 AWS。":
+   (selected(targets,"target").auto_merge?"此申请将自动合并到 main 并投递 AWS。":"此申请需要 Gitea 审核。")+"流水线可能产生费用，创建实例仍需 AWS 审批。");
  $("dialog").showModal()
  }catch(e){warn(e)}finally{locked=false;$("review").disabled=!inv}
 };
 $("cancel").onclick=()=>$("dialog").close();
 $("send").onclick=async()=>{
  if(locked)return;locked=true;$("send").disabled=true;$("cancel").disabled=true;
- try{await api("requests",submission,idem);idem=null;previous=null;$("dialog").close();$("name").value="";$("reason").value="";await list()}
+ try{
+  const saved=await api("requests",submission,idem);
+  if(!DEMO){
+   if(!/^[a-f0-9]{32}$/.test(saved.id))throw Error("未收到申请编号，请先在我的申请核对记录");
+   lastId=saved.id;txt("receipt","申请已受理　"+lastId+"　请在下方查看进度，无需重复提交。");show("receipt",true)
+  }
+  idem=null;previous=null;$("dialog").close();$("name").value="";$("reason").value="";await list()
+ }
  catch(e){show("error",true);txt("error",e.message);if(!$("dialog").open)warn(e)}finally{locked=false;$("send").disabled=false;$("cancel").disabled=false}
 };
 $("dialog").oncancel=e=>{if(locked)e.preventDefault()};
 function tab(isNew){
+ clearTimeout(pollTimer);historySeq++;
  show("entry",isNew);show("history",!isNew);$("new").classList.toggle("active",isNew);$("mine").classList.toggle("active",!isNew);warn();window.scrollTo(0,0);
 }
-async function list(){
- tab(false);
- try{let rows=await api("requests");$("items").replaceChildren();if(!rows.length)$("items").append(el("section","还没有申请记录。"));
+async function list(background=false){
+ if(!background)tab(false);
+ clearTimeout(pollTimer);
+ const seq=++historySeq;
+ try{
+ const rows=await api("requests");if(seq!==historySeq||$("history").hidden)return;
+ const expanded=new Set([...document.querySelectorAll("#items details[open]")].map(x=>x.dataset.id));
+ warn();$("items").replaceChildren();if(!rows.length)$("items").append(el("section","还没有申请记录。"));
  for(let r of rows){
  let n=el("section",""),header=el("div",""),title=el("h3",r.params.name),tag=el("span",stages[r.stage]);tag.className="tag"+(r.stage==="done"?" ok":"");title.append(tag);header.className="line";header.append(title,el("small",new Date(r.created*1000).toLocaleString()));n.append(header,el("p",r.target+"　·　"+r.params.type+"　·　"+r.params.disk+" GiB　·　"+r.id));
+ if(lastId&&r.id===lastId)n.dataset.recent="true";
  if(r.url){let a=el("a","查看 Gitea PR #"+r.pr+" ↗");a.href=r.url;a.target="_blank";a.rel="noopener noreferrer";n.append(a)}
+ if(r.sha)n.append(el("p","合并提交　"+r.sha.slice(0,12)));
+ if(r.version)n.append(el("p","已投递 S3　ec2/source.zip　版本 "+r.version));
  if(r.execution)n.append(el("p","流水线执行 ID　"+r.execution));if(r.error)n.append(el("p",r.error));
  if(r.result)n.append(el("p","实例　"+r.result.instance+"　·　私有地址　"+r.result.private_ip));
- let f=el("details",""),sub=el("div","");details(sub,r);f.append(el("summary","查看申请参数"),sub);n.append(f);
+ let f=el("details",""),sub=el("div","");f.dataset.id=r.id;f.open=expanded.has(r.id);details(sub,r);f.append(el("summary","查看申请参数"),sub);n.append(f);
  if(DEMO&&r.stage!=="done"){let step=el("button","演示下一步 →");step.style.marginTop="12px";step.onclick=()=>{r.stage=({review:"planning",planning:"approval",approval:"applying",applying:"done"})[r.stage];if(r.stage==="done")r.result={instance:"i-demo",private_ip:"192.0.2.10"};list()};n.append(step)}
  $("items").append(n)
- }}catch(e){warn(e)}
+ }
+ if(!DEMO){
+  const active=rows.some(r=>!["done","closed","blocked","failed","review_failed"].includes(r.stage));
+  txt("histHint",active?"处理中，每 15 秒刷新一次。仅展示本人最近 100 条申请。":"仅展示本人有权限查看的最近 100 条申请。");
+  if(active)pollTimer=setTimeout(()=>{if(seq===historySeq&&!$("history").hidden)list(true)},15000)
+ }
+ }catch(e){if(seq===historySeq){txt("histHint","更新失败，请点击刷新状态。");warn(e)}}
 }
 async function start(){
- try{let data=await api("targets");targets=data.targets;show("login",false);show("tabs",true);show("exit",!DEMO);txt("badge",DEMO?"离线演示":data.user);if(!DEMO)$("badge").className="tag ok";
+ try{let data=await api("targets");targets=data.targets;if(embedded)viewer=data.user;else show("login",false);show("tabs",true);show("exit",!DEMO&&!embedded);txt("badge",DEMO?"离线演示":data.user);if(!DEMO)$("badge").className="tag ok";
  fill("target",targets,t=>[t.app,t.environment,t.site.toUpperCase()].join(" / "));tab(true);await load()
  }catch(e){warn(e)}
 }
-$("auth").onsubmit=e=>{e.preventDefault();token=val("token").trim();$("token").value="";start()};
+if(!embedded)$("auth").onsubmit=async e=>{e.preventDefault();const btn=$("auth").querySelector("button");if(btn.disabled)return;
+ btn.disabled=true;token=val("token").trim();$("token").value="";try{await start()}finally{btn.disabled=false}};
 $("exit").onclick=()=>location.reload();$("reload").onclick=load;$("target").onchange=load;$("vpc").onchange=net;
-$("image").onchange=compatible;$("subnet").onchange=compatible;$("request").oninput=e=>{if(e.target.tagName!=="SELECT")summary()};$("type").onchange=summary;$("key").onchange=summary;$("new").onclick=()=>{tab(true);load()};$("mine").onclick=list;$("refresh").onclick=list;
-if(DEMO){txt("hint","仅模拟审批，不连接 AWS");txt("histHint","模拟审批流程，刷新页面会清空记录。");txt("subtitle","演示环境 · 可切换目标、镜像和子网，模拟提交及审批。");txt("send","模拟提交");start()}else{txt("badge","未登录");show("login",true)}
+$("typeFilter").oninput=e=>{e.stopPropagation();compatible()};$("typeFilter").onkeydown=e=>{if(e.key==="Enter")e.preventDefault()};
+$("image").onchange=compatible;$("subnet").onchange=compatible;$("request").oninput=e=>{if(e.target.tagName!=="SELECT")summary()};$("type").onchange=summary;$("key").onchange=summary;$("new").onclick=()=>{tab(true);load()};$("mine").onclick=$("refresh").onclick=()=>list();
+if(embedded){txt("badge","正在核实 Appsmith 账号…");start()}
+else if(DEMO){txt("hint","仅模拟审批，不连接 AWS");txt("histHint","模拟审批流程，刷新页面会清空记录。");txt("subtitle","演示环境 · 可切换目标、镜像和子网，模拟提交及审批。");txt("send","模拟提交");start()}else{txt("badge","未登录");show("login",true)}
 </script></body></html>

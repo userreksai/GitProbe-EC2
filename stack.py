@@ -2,6 +2,7 @@
 import base64, io, json, sys, zipfile
 from pathlib import Path
 from policy import check_policy, require, encode, digest
+from live_options import CANONICAL
 
 HERE=Path(__file__).resolve().parent
 
@@ -29,7 +30,7 @@ def doc(rules):
 def spec(mode,p):
     data=io.BytesIO()
     with zipfile.ZipFile(data,"w") as z:
-        for f in ("policy.py","runner.py","main.tf","policy.json"):
+        for f in ("policy.py","live_options.py","runner.py","main.tf","policy.json"):
             z.writestr(zipfile.ZipInfo(f),encode(p) if f=="policy.json" else (HERE/f).read_bytes(),zipfile.ZIP_DEFLATED)
     commands=["set -eu","cd /tmp",
         "echo "+base64.b64encode(data.getvalue()).decode()+" | base64 -d > trusted.zip",
@@ -103,13 +104,22 @@ def build(t):
                 choices.extend(base+"subnet/"+i for i in net["subnets"])
                 choices.extend(base+"security-group/"+i for i in net["groups"])
             choices.append(base+"network-interface/*")
+            launch={"StringEquals":{"ec2:MetadataHttpTokens":"required","aws:RequestTag/ManagedBy":"GitProbe"}}
+            if "scope" in p:
+                choices.extend(base+k+"/*" for k in ("key-pair","subnet","security-group"))
+            else:
+                launch["StringEquals"]["ec2:InstanceType"]=p["types"]
             rules.extend([allow("s3:PutObject",[results,sub("$"+"{State.Arn}/receipts/*")])])
             # Only the Apply project can have launch permission.
             for statement in [allow("ec2:RunInstances",choices),
-                 allow("ec2:RunInstances",base+"instance/*",{"StringEquals":{"ec2:InstanceType":p["types"],"ec2:MetadataHttpTokens":"required","aws:RequestTag/ManagedBy":"GitProbe"}}),
+                 allow("ec2:RunInstances",base+"instance/*",launch),
                  allow("ec2:RunInstances",base+"volume/*",{"Bool":{"ec2:Encrypted":"true"},"StringEquals":{"ec2:VolumeType":"gp3"},"NumericLessThanEquals":{"ec2:VolumeSize":str(p["max_disk"])}}),
                  allow("ec2:CreateTags",[base+"instance/*",base+"volume/*"],{"StringEquals":{"ec2:CreateAction":"RunInstances"}})]:
                 rules.append({"Fn::If":["Live",statement,ref("AWS::NoValue")]})
+            if "scope" in p:
+                # Only official publishers and this account's own images.
+                rules.append({"Fn::If":["Live",allow("ec2:RunInstances","arn:aws:ec2:"+region+"::image/*",
+                    {"StringEquals":{"ec2:Owner":["amazon",CANONICAL,account]}}),ref("AWS::NoValue")]})
         role(mode+"Role","codebuild",rules)
         put(mode,"CodeBuild::Project",Artifacts={"Type":"CODEPIPELINE"},ServiceRole=att(mode+"Role"),
             Source={"Type":"CODEPIPELINE","BuildSpec":spec(mode,p)},TimeoutInMinutes=30,
