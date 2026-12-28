@@ -21,7 +21,7 @@ FRONT = "gitprobe-entry-8890"
 LABEL = "org.gitprobe.entry"
 BACKUP = Path("/var/backups/gitprobe-entry-8890")
 ACTIVE = BACKUP/"active"
-PORT, INNER, TEST = 8890, 18890, 18990
+PORT, INNER = 8890, 18890
 
 
 def run(*cmd, timeout=60, stdin=None):
@@ -50,12 +50,23 @@ def move_port(data):
     return changed
 
 
-def config(hosts,origin,probe=False):
+def bind_loopback(sock,port):
+    try:
+        sock.bind(("127.0.0.1",port))
+    except OSError as exc:
+        target=f"Appsmith 内部端口 127.0.0.1:{port}" if port else "127.0.0.1 旁路临时端口"
+        raise RuntimeError(f"{target} 无法绑定，尚未切换 8890。{exc}") from exc
+    return sock.getsockname()[1]
+
+
+def config(hosts,origin,probe=None):
     site = origin.split("://",1)[1]
     require(re.fullmatch("[A-Za-z0-9.-]+(?::[0-9]+)?",site), "域名无效")
     listens = " ".join(f"listen {ip}:{PORT};" for ip in hosts)
     if probe:
-        listens = f"listen 127.0.0.1:{TEST};"
+        port,marker=probe
+        require(1024<=port<=65535 and re.fullmatch("[a-z0-9_-]+",marker),"旁路参数无效")
+        listens = f"listen 127.0.0.1:{port}; add_header X-GitProbe-Probe {marker} always;"
     return ("""worker_processes 1;
 pid /tmp/nginx.pid;
 error_log stderr crit;
@@ -126,9 +137,12 @@ def wait_health(port,origin,timeout=180):
     raise RuntimeError("Appsmith 健康检查失败，端口 "+str(port))
 
 
-def check_routes(port,origin,live):
+def check_routes(port,origin,live,probe_id=None):
     wait_health(port,origin,25)
-    code,_,body=fetch(port,"/",origin)
+    code,h,body=fetch(port,"/",origin)
+    if not live:
+        require(probe_id and h.get("X-GitProbe-Probe")==probe_id,
+                f"127.0.0.1:{port} 未响应本次旁路标识，停止切换")
     require(code==200 and b"<html" in body.lower(),"Appsmith 首页无效")
     code,h,body=fetch(port,"/gitprobe-ec2/",origin)
     if not live:
@@ -235,23 +249,26 @@ def prepare(directory,old,new,origin,image):
         run("systemctl","is-active","--quiet",unit)
     require(not exists(FRONT),"已有入口容器，请核对状态")
     hosts=check_stack(old,new)
-    for p in [INNER,TEST]:
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1",p))
     require(image and not image.startswith("-"),"请指定可信的 Nginx 镜像")
     image_id=run("docker","image","inspect","--format","{{.Id}}",image)
     require(re.fullmatch(r"sha256:[0-9a-f]{64}",image_id),"请先准备 Nginx 镜像")
     print("使用本机镜像",image_id,"监听地址",hosts,flush=True)
     front=directory/"front.conf"
     probe=directory/"probe.conf"
-    for path,is_probe in [(front,False),(probe,True)]:
-        path.write_text(config(hosts,origin,is_probe),encoding="utf8")
-        path.chmod(0o644)
-        nginx(path,image_id,directory.name)
+    # --check and --switch can run back-to-back. Never depend on an old probe
+    # port leaving TIME_WAIT. Reserve the candidate until handing it to Nginx.
+    with socket.socket() as inner, socket.socket() as candidate:
+        bind_loopback(inner,INNER)
+        port=bind_loopback(candidate,0)
+        print(f"旁路预检 127.0.0.1:{port}，Appsmith 内部端口 {INNER}",flush=True)
+        for path,params in [(front,None),(probe,(port,directory.name))]:
+            path.write_text(config(hosts,origin,params),encoding="utf8")
+            path.chmod(0o644)
+            nginx(path,image_id,directory.name)
     name=FRONT+"-probe-"+directory.name
     try:
         nginx(probe,image_id,directory.name,name)
-        check_routes(TEST,origin,False)
+        check_routes(port,origin,False,probe_id=directory.name)
     finally:
         remove_own(name,directory.name)
     print("OK 旁路验证，通过临时回环入口访问 Appsmith 和原 API。目标",origin+"/gitprobe-ec2/",flush=True)

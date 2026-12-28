@@ -1,6 +1,7 @@
-"""Port-switch tests use fake Docker and local fixtures. They never contact a host."""
+"""Port-switch tests use fake Docker, local fixtures and loopback sockets only."""
 import copy
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,6 +35,7 @@ class Portal(unittest.TestCase):
         self.new,_=sw.make_candidate(self.old,copy.deepcopy(self.plan))
         self.nginx=self.enterContext(patch.object(sw,"nginx"))
         self.recreate=self.enterContext(patch.object(sw,"recreate"))
+        self.real_routes=sw.check_routes
         self.routes=self.enterContext(patch.object(sw,"check_routes"))
         self.real_remove=sw.remove_own
         self.remove=self.enterContext(patch.object(sw,"remove_own"))
@@ -56,10 +58,55 @@ class Portal(unittest.TestCase):
         self.assertIn("proxy_pass http://127.0.0.1:9182;",cfg)
         self.assertIn("proxy_set_header Upgrade $http_upgrade;",cfg)
         self.assertIn("proxy_set_header Host portal.example.org;",cfg)
-        probe=sw.config(["0.0.0.0"],self.origin,True)
-        self.assertIn("listen 127.0.0.1:18990;",probe)
+        self.assertNotIn("X-GitProbe-Probe",cfg)
+        probe=sw.config(["0.0.0.0"],self.origin,(40127,"test-abc"))
+        self.assertIn("listen 127.0.0.1:40127;",probe)
+        self.assertIn("add_header X-GitProbe-Probe test-abc always;",probe)
         self.assertIn("proxy_pass http://127.0.0.1:8890;",probe)
         self.assertNotIn("listen 0.0.0.0",probe)
+
+    def test_back_to_back_preflights(self):
+        with patch.object(sw,"check_stack",return_value=["0.0.0.0"]), \
+             patch.object(sw,"exists",return_value=False), \
+             patch.object(sw,"run",return_value="sha256:"+"0"*64), \
+             patch.object(sw,"INNER",0), socket.socket() as busy:
+            sw.prepare(self.d,self.old,self.new,self.origin,"image")
+            first=self.routes.call_args.args[0]
+            self.assertGreater(first,0)
+            # Simulate a port that is still occupied on the second invocation.
+            busy.bind(("127.0.0.1",first))
+            busy.listen(1)
+            sw.prepare(self.d,self.old,self.new,self.origin,"image")
+            second=self.routes.call_args.args[0]
+            self.assertNotEqual(first,second)
+            self.routes.assert_called_with(second,self.origin,False,probe_id=self.d.name)
+            self.assertIn(f"listen 127.0.0.1:{second};",(self.d/"probe.conf").read_text())
+            self.assertEqual(self.remove.call_count,2)
+            self.recreate.assert_not_called()
+
+    def test_busy_inner_port_stops_before_docker_changes(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0))
+            listener.listen(1)
+            port=listener.getsockname()[1]
+            with patch.object(sw,"check_stack",return_value=["0.0.0.0"]), \
+                 patch.object(sw,"exists",return_value=False), \
+                 patch.object(sw,"run",return_value="sha256:"+"0"*64), \
+                 patch.object(sw,"INNER",port):
+                with self.assertRaisesRegex(RuntimeError,f"127.0.0.1:{port}"):
+                    sw.prepare(self.d,self.old,self.new,self.origin,"image")
+        self.nginx.assert_not_called()
+        self.recreate.assert_not_called()
+        self.assertEqual(sw.read_all(),self.old)
+
+    def test_reject_wrong_probe(self):
+        with patch.object(sw,"fetch",return_value=(200,{"X-GitProbe-Probe":"old"},b"<html>")):
+            with self.assertRaisesRegex(ValueError,"旁路标识"):
+                self.real_routes(40127,self.origin,False,probe_id=self.d.name)
+        with patch.object(sw,"fetch",side_effect=[
+            (200,{"X-GitProbe-Probe":self.d.name},b"<html>"),
+            (404,{"Content-Type":"application/json"},b"{}")]):
+            self.real_routes(40127,self.origin,False,probe_id=self.d.name)
 
     def test_drift_and_policy(self):
         self.assertRaises(ValueError,sw.make_candidate,self.old,{**self.plan,"changed":True})
