@@ -147,13 +147,14 @@ def available_networks(networks):
     return usable
 
 
-def select_policy(base, target, opts, user):
+def select_policy(base, target, opts, user, find=None):
+    find = find or (lambda ids: lookup(target, ids))
     networks = available_networks(opts["networks"])
     keys = [k for k in opts["keys"] if matches(r"[a-zA-Z0-9_.-]{1,100}", k["id"]) and k["id"] != "REPLACE_KEY"]
     require(keys, "没有符合策略的现有密钥对，请在香港区域核对 KeyName")
     require(opts["images"], "06 未返回可用镜像")
-    print("正在用 04 查询身份核对 AMI 所有者及磁盘映射…", flush=True)
-    owners = lookup(target, [i["id"] for i in opts["images"]])
+    print("正在核对 AMI 所有者及磁盘映射…", flush=True)
+    owners = find([i["id"] for i in opts["images"]])
     images = [i for i in opts["images"] if i["id"] in owners]
     if len(images) != len(opts["images"]):
         print("已跳过失效或含多条设备映射的 AMI，正式策略仅允许单根盘映射")

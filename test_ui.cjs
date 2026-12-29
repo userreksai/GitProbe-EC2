@@ -68,7 +68,7 @@ await live.route("**/*",async route=>{
   if(changed)return route.fulfill({status:403,json:{detail:"登录账号已变化，请刷新 Appsmith"}});
  }else if(req.headers()["authorization"]!=="Bearer "+credential)return route.fulfill({status:401,json:{detail:"凭证无效"}});
  let payload={};
- if(endpoint==="targets")payload={user:"ops.hk",targets:[{id:"hk-test",app:"test",region:"ap-east-1",environment:"test",site:"hk",auto_merge:true}]};
+ if(endpoint==="targets")payload={user:"ops.hk",targets:[{id:"hk-test",app:"test",region:"ap-east-1",environment:"test",site:"hk",auto_merge:true},{id:"hk-rds",app:"test",region:"ap-east-1",environment:"test",site:"hk",product:"rds",auto_merge:true}]};
  if(endpoint==="options/hk-test")payload={images:[{id:"ami-demo",arch:"arm64",minimum:10,label:"Test Linux"}],types:[{id:"t4g.micro",cpu:2,memory:1,arch:["arm64"],zones:["ap-east-1a"]}],keys:[{id:"test",fingerprint:"mock"}],networks:[{id:"test",label:"Test",groups:[{id:"sg-test",label:"ops"}],subnets:[{id:"subnet-test",zone:"ap-east-1a",label:"subnet",cidr:"10.0.0.0/24"}]}],max_disk:80,snapshot:"test"};
  if(endpoint==="requests"){
   if(req.method()==="POST"){
@@ -77,7 +77,7 @@ await live.route("**/*",async route=>{
    submitted={...req.postDataJSON(),id:events.at(-1),stage:"merging",pr:12,url:"https://git.example.invalid/pulls/12",created:1700000000};
    if(loseResponse){loseResponse=false;return route.abort()}
    payload={id:submitted.id}
-  } else payload=submitted?[submitted]:[]
+  } else payload=submitted?[submitted,{id:"other",product:"rds",stage:"done",created:1700000000,params:{name:"other-product-row"}}]:[]
  }
  if(fromCE&&endpoint==="targets")payload.user="one@example.org";
  return route.fulfill({json:payload});
@@ -87,6 +87,8 @@ await live.fill("#name","test-order");await live.fill("#reason","演示申请和
 await live.click("#review");await live.locator("#dialog").waitFor();assert.match(await live.locator("#warning").textContent(),/自动合并到 main/);
 await live.click("#send");await live.locator("#items a").waitFor();
 assert.match(submitted.id,/^[a-f0-9]{32}$/);
+assert.equal(await live.locator("#target option").count(),1);
+assert.doesNotMatch(await live.locator("#items").textContent(),/other-product-row/);
 assert.equal(submitted.params.type,"t4g.micro");assert(!JSON.stringify(submitted).includes(credential));
 assert.deepEqual(calls.map(x=>x.slice(0,2)),[["GET","targets"],["GET","options/hk-test"],["POST","preview"],["POST","requests"],["GET","requests"]]);
 assert.deepEqual(errors,[]);console.log("OK: live form with intercepted API, personal login, preview, idempotent POST, PR link");

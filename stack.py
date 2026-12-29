@@ -4,6 +4,7 @@ from pathlib import Path
 from policy import check_policy, require, encode, digest
 
 HERE=Path(__file__).resolve().parent
+REVIEW_MINUTES=23*60
 
 
 def ref(k):
@@ -76,12 +77,21 @@ def build(t):
     locks=sub("$"+"{State.Arn}/ec2/*/terraform.tfstate.tflock")
     pipeline=sub("arn:aws:codepipeline:$"+"{AWS::Region}:$"+"{AWS::AccountId}:$"+"{Pipeline}")
     read=allow("ec2:DescribeVpcs ec2:DescribeKeyPairs ec2:DescribeSecurityGroups ec2:DescribeSubnets ec2:DescribeInstanceTypes ec2:DescribeInstanceTypeOfferings ec2:DescribeImages","*",{"StringEquals":{"aws:RequestedRegion":region}})
+    conditions={"Live":{"Fn::Equals":[ref("EnableApply"),"true"]}}
     for k,rules in [
         ("Query",[read,allow("codepipeline:ListPipelineExecutions codepipeline:GetPipelineExecution codepipeline:ListActionExecutions",pipeline),
                   allow("s3:GetObject",results)]),
-        ("Upload",[allow("s3:PutObject",source)])]:
-        role(k+"Role","rolesanywhere",rules,{"ArnEquals":{"aws:SourceArn":sub(
-            "arn:aws:rolesanywhere:"+region+":"+account+":trust-anchor/$"+"{"+k+"AnchorId}")},
+        ("Upload",[allow("s3:PutObject",source),allow("s3:ListBucketVersions",att("Inbox"))])]:
+        # Keep a trust anchor that is already in use, otherwise create it from the CA certificate.
+        conditions["New"+k+"Anchor"]={"Fn::Equals":[ref(k+"AnchorId"),""]}
+        put(k+"Anchor","RolesAnywhere::TrustAnchor",Name=sub("$"+"{AWS::StackName}-"+k),Enabled=True,
+            Source=dict(SourceType="CERTIFICATE_BUNDLE",SourceData=dict(X509CertificateData=ref(k+"CaPem"))))
+        # Filling in AnchorId later must not delete the anchor that the role still trusts.
+        resources[k+"Anchor"].update(Condition="New"+k+"Anchor",DeletionPolicy="RetainExceptOnCreate",UpdateReplacePolicy="Retain")
+        anchor={"Fn::If":["New"+k+"Anchor",ref(k+"Anchor"),ref(k+"AnchorId")]}
+        outputs[k+"AnchorId"]={"Value":anchor}
+        role(k+"Role","rolesanywhere",rules,{"ArnEquals":{"aws:SourceArn":{"Fn::Join":["",[
+            "arn:aws:rolesanywhere:"+region+":"+account+":trust-anchor/",anchor]]}},
             "StringEquals":{"aws:SourceAccount":account,"aws:PrincipalTag/x509Subject/CN":ref(k+"CN")}})
         put(k+"Profile","RolesAnywhere::Profile",Name=sub("$"+"{AWS::StackName}-"+k),Enabled=True,
             DurationSeconds=900,RoleArns=[att(k+"Role")])
@@ -134,11 +144,14 @@ def build(t):
         if name=="Apply":
             variables.append(dict(name="APPROVED_HASH",value="#{PlanVars.PROOF}",type="PLAINTEXT"))
         return dict(ProjectName=ref(name),EnvironmentVariables=encode(variables).decode())
-    put("Pipeline","CodePipeline::Pipeline",RoleArn=att("PipelineRole"),PipelineType="V2",ExecutionMode="QUEUED",
+    review=stage("Review","Approval","Manual",{"CustomData":"Approve within 23h. Check Plan logs and Git PR. +1 EC2 / 0 modify / 0 destroy. #{PlanVars.SUMMARY} SHA256 #{PlanVars.PROOF}"})
+    # The runner refuses a plan older than 24 hours, so the approval has to end before that.
+    review["Actions"][0]["TimeoutInMinutes"]=REVIEW_MINUTES
+    put("Pipeline","CodePipeline::Pipeline",RoleArn=att("PipelineRole"),PipelineType="V2",ExecutionMode="PARALLEL",
         RestartExecutionOnUpdate=False,ArtifactStore=dict(Type="S3",Location=ref("Artifacts")),Stages=[
             stage("Source","Source","S3",dict(S3Bucket=ref("Inbox"),S3ObjectKey="ec2/source.zip",PollForSourceChanges="false"),out="Request"),
             stage("Plan","Build","CodeBuild",cb("Plan"),"Request","Saved","PlanVars"),
-            stage("Review","Approval","Manual",{"CustomData":"Check Plan logs and Git PR. +1 EC2 / 0 modify / 0 destroy. #{PlanVars.SUMMARY} SHA256 #{PlanVars.PROOF}"}),
+            review,
             stage("Apply","Build","CodeBuild",cb("Apply"),"Saved")])
     outputs["Pipeline"]={"Value":ref("Pipeline")}
     outputs["PlanProject"]={"Value":ref("Plan")}
@@ -152,12 +165,23 @@ def build(t):
             InputTemplate='{"sourceRevisions":[{"actionName":"Source","revisionType":"S3_OBJECT_VERSION_ID","revisionValue":<version>}]}'))])
     params={"EnableApply":{"Type":"String","AllowedValues":["false","true"],"Default":"false"}}
     for k in ("Upload","Query"):
-        params[k+"CN"]=dict(Type="String",AllowedPattern="[a-zA-Z0-9.-]+")
-        params[k+"AnchorId"]=dict(Type="String",AllowedPattern="[0-9a-f-]{36}")
+        params[k+"CN"]=dict(Type="String",AllowedPattern="[a-zA-Z0-9.-]+",Default="git-"+k.lower()+"-01")
+        params[k+"AnchorId"]=dict(Type="String",AllowedPattern="([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})?",Default="",
+            Description="Existing trust anchor. Leave empty to create one from "+k+"CaPem")
+        params[k+"CaPem"]=dict(Type="String",Default="",Description="Public CA certificate, never a private key")
+    def filled(k):
+        return {"Fn::Not":[{"Fn::Equals":[ref(k),""]}]}
+    checks=[{"Assert":{"Fn::Equals":[ref("AWS::"+k),v]},"AssertDescription":"Wrong "+k}
+            for k,v in (("AccountId",account),("Region",region))]
+    def empty(k):
+        return {"Fn::Equals":[ref(k),""]}
+    checks.extend({"Assert":{"Fn::Or":[{"Fn::And":[filled(k+a),empty(k+b)]} for a,b in (("AnchorId","CaPem"),("CaPem","AnchorId"))]},
+                   "AssertDescription":"Set exactly one of "+k+"AnchorId and "+k+"CaPem"} for k in ("Upload","Query"))
+    checks.append({"Assert":{"Fn::Not":[{"Fn::Equals":[ref("QueryCN"),ref("UploadCN")]}]},
+                   "AssertDescription":"QueryCN and UploadCN must be different certificates"})
     return dict(AWSTemplateFormatVersion="2010-09-09",Parameters=params,
-        Rules={"Destination":{"Assertions":[{"Assert":{"Fn::Equals":[ref("AWS::"+k),v]},
-            "AssertDescription":"Wrong "+k} for k,v in (("AccountId",account),("Region",region))]}},
-        Conditions={"Live":{"Fn::Equals":[ref("EnableApply"),"true"]}},Resources=resources,Outputs=outputs)
+        Rules={"Destination":{"Assertions":checks}},
+        Conditions=conditions,Resources=resources,Outputs=outputs)
 
 
 if __name__=="__main__":

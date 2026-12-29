@@ -91,7 +91,7 @@ def run(mode):
             IfNoneMatch="*",ExpectedBucketOwner=p["account"])
         tf("apply","-no-color","-input=false","-lock-timeout=60s","saved.tfplan")
         out=tf("output","-json",read=True)
-        result=dict(request=rid,sha=data["sha"],execution=execution,
+        result=dict(request=rid,sha=data["sha"],execution=execution,module=trusted,
                     instance=out["instance_id"]["value"],private_ip=out["private_ip"]["value"])
         s3.put_object(Bucket=os.environ["INBOX"],Key="results/"+rid+".json",Body=encode(result),
             ExpectedBucketOwner=p["account"],IfNoneMatch="*",ContentType="application/json")

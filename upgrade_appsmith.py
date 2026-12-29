@@ -11,6 +11,8 @@ import tempfile
 import time
 from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler, Request
 
+import ops
+
 HERE = Path(__file__).resolve().parent
 APP = Path("/opt/gitprobe-ec2")
 CFG = Path("/etc/gitprobe-ec2/catalog.json")
@@ -139,8 +141,9 @@ def change(paths, old, new):
         install(paths, new)
     except (Exception, KeyboardInterrupt):
         print("部署检查失败，正在恢复升级前的三个文件")
-        install(paths, old)
-        print("已恢复旧版本")
+        with ops.shield():
+            install(paths, old)
+            print("已恢复旧版本")
         raise
     print("回滚命令  sudo python3 -B upgrade_appsmith.py --rollback", folder.name)
 
@@ -156,6 +159,11 @@ def main():
     parser.add_argument("--install", action="store_true", help="执行本机升级，不修改 AWS EnableApply")
     args = parser.parse_args()
     require(os.geteuid() == 0, "请使用 sudo python3 -B")
+    with ops.exclusive():
+        execute(args)
+
+
+def execute(args):
     paths = {"catalog.json": CFG, **{name: APP/name for name in BASE}}
     require(all(p.is_file() and not p.is_symlink() for p in paths.values()), "未找到标准安装文件或检测到符号链接")
     old = {name: p.read_bytes() for name, p in paths.items()}

@@ -3,7 +3,8 @@ import argparse, json
 from pathlib import Path
 import boto3
 from common import AWS_CONFIG, target, session
-from policy import check_policy, inventory, require
+import products
+from policy import require
 
 
 def main():
@@ -22,10 +23,14 @@ def main():
         t=target(a.target)
         s=session(t,"query")
     policy=t["policy"]
-    check_policy(policy)
+    product=products.product(t)
+    product.check_policy(policy)
     ident=s.client("sts",config=AWS_CONFIG).get_caller_identity()
     require(ident["Account"]==policy["account"],"当前 AWS 账号错误，停止")
-    inv=inventory(s.client("ec2",config=AWS_CONFIG),policy)
+    inv=product.inventory(lambda name:s.client(name,config=AWS_CONFIG),policy)
+    if product.NAME!="ec2":
+        print(policy["id"],policy["region"],"已核对账号和可选资源")
+        return
     print(policy["id"],policy["region"],"已核对账号、镜像所有者、密钥对及网络")
     for n in inv["networks"]:
         print(n["id"],"通过过滤的安全组",",".join(g["id"] for g in n["groups"]))

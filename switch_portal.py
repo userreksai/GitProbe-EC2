@@ -12,6 +12,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, ProxyHandler, build_opener
 
+import ops
 import setup_session as session
 import upgrade_appsmith as up
 from upgrade_appsmith import require
@@ -377,13 +378,14 @@ def main():
     mode.add_argument("--finish-rollback",action="store_true",help="仅核验已还原的配置和服务，成功后结束回滚记录，不重启服务")
     mode.add_argument("--status",action="store_true")
     parser.add_argument("--image",default="nginx:stable-alpine")
+    parser.add_argument("--target",help="只有一个已启用目标时可省略")
     args=parser.parse_args()
     require(os.geteuid()==0,"请使用 sudo python3 -B")
     os.umask(0o077)
     BACKUP.mkdir(mode=0o700,parents=True,exist_ok=True)
     require(not BACKUP.is_symlink() and BACKUP.stat().st_uid==0 and not BACKUP.stat().st_mode & 0o077,
             "请核对备份目录权限")
-    with (BACKUP/"lock").open("a") as lock:
+    with ops.exclusive(), (BACKUP/"lock").open("a") as lock:
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
@@ -416,9 +418,12 @@ def main():
             print("OK 本机 8890 和表单通过")
             return
         require(not ACTIVE.exists(),"已有切换记录，请先 --status 或 --rollback")
-        require((session.STAGE/"plan.json").is_file(),"先运行 setup_session.py --prepare 并确认成功")
-        plan=json.loads((session.STAGE/"plan.json").read_bytes())
         old=read_all()
+        alias=session.select(json.loads(old["catalog.json"].decode("utf-8-sig")),args.target)
+        saved=session.stage(alias)/"plan.json"
+        require(saved.is_file(),"先运行 setup_session.py --prepare 并确认成功")
+        plan=json.loads(saved.read_bytes())
+        require(plan["bind"]==session.bind(plan["cfg"],alias),"计划不属于目标 "+alias+"，请重新 --prepare")
         new,origin=make_candidate(old,plan)
         if args.check:
             with tempfile.TemporaryDirectory(prefix="test-",dir=BACKUP) as tmp:

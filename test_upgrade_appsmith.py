@@ -89,21 +89,31 @@ class Upgrade(unittest.TestCase):
         self.enterContext(patch.object(setup,"STAGE",self.backups/"session-plan"))
         self.enterContext(patch.object(setup,"docker_port",return_value=8899))
         self.enterContext(patch.object(setup.os,"umask"))
+        for path in self.paths:
+            if path.name in upgrade.BASE:
+                path.write_bytes((upgrade.HERE/path.name).read_bytes())
         cfg=json.loads(self.cfg.read_bytes().replace(b"-00000000000000000",b"-1234567890abcdef0"))
         cfg["targets"][0]["policy"]["keys"]=["demo-key"]
         cfg["targets"][0]["policy"]["images"]["ami-1234567890abcdef0"]["owner"]="123456789012"
         self.cfg.write_text(json.dumps(cfg),encoding="utf8")
         before=self.files()
-        def call(option,answers=()):
-            with patch("sys.argv",["setup_session.py","--repo",cfg["repo"],option]),patch("builtins.input",side_effect=answers):
+        def call(option,answers=(),target="hk-test"):
+            with patch("sys.argv",["setup_session.py","--repo",cfg["repo"],"--target",target,option]),patch("builtins.input",side_effect=answers):
                 setup.main()
         call("--prepare",["https://portal.example.org","user@example.org=ops.hk","dev@example.org=ops.dev",""])
         self.assertEqual(self.files(),before)
-        self.assertTrue((setup.STAGE/"stack.json").is_file())
+        self.assertTrue((setup.stage("hk-test")/"stack.json").is_file())
         with self.assertRaises(ValueError):
             call("--install",["wrong"])
+        # The plan was prepared for hk-test. Installing it as another target must fail.
+        with self.assertRaises(ValueError):
+            call("--install",target="other")
+        setup.stage("other").mkdir()
+        (setup.stage("other")/"plan.json").write_bytes((setup.stage("hk-test")/"plan.json").read_bytes())
+        with self.assertRaisesRegex(ValueError,"计划不属于目标"):
+            call("--install",target="other")
         self.assertEqual(self.files(),before)
-        expected=json.loads((setup.STAGE/"stack.json").read_bytes())["Outputs"]["PolicyHash"]["Value"]
+        expected=json.loads((setup.stage("hk-test")/"stack.json").read_bytes())["Outputs"]["PolicyHash"]["Value"]
         call("--install",[expected])
         installed=json.loads(self.cfg.read_bytes())
         self.assertTrue(installed["targets"][0]["auto_merge"])

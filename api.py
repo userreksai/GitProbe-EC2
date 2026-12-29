@@ -4,9 +4,10 @@ from pathlib import Path
 import requests
 from fastapi import FastAPI, Request, Header, HTTPException, Depends
 from fastapi.responses import HTMLResponse, JSONResponse
-from common import (ROOT, db, settings, targets, target, session, AWS_CONFIG,
+import products, resources
+from common import (ROOT, db, settings, targets, target, session, AWS_CONFIG, grants, tracked,
                     secret, git, merged, document, check_pr, GitError)
-from policy import (inventory, check_ticket, validate, require, digest, encode, matches, Denied)
+from policy import require, digest, encode, matches, Denied
 
 log=logging.getLogger("uvicorn.error")
 
@@ -23,17 +24,21 @@ def init():
         # Only new auto_pending jobs opt in. Existing pending/review jobs keep their original path.
         if "merge_head" not in {col["name"] for col in c.execute("PRAGMA table_info(jobs)")}:
             c.execute("ALTER TABLE jobs ADD COLUMN merge_head TEXT")
+        if "delivered" not in {col["name"] for col in c.execute("PRAGMA table_info(jobs)")}:
+            c.execute("ALTER TABLE jobs ADD COLUMN delivered INTEGER")
+        resources.init(c,settings())
 
 
 def change(r,**values):
     with db() as c:
         c.execute("UPDATE jobs SET "+",".join(k+"=?" for k in values)+" WHERE id=?",
                   [*values.values(),r["id"]])
+        resources.settle(c,r,values,settings())
 
 
 def current(authorization:str=Header(default="")):
     if "appsmith_session" in settings():
-        raise HTTPException(403,"请从 Appsmith 内的 EC2 申请页面访问")
+        raise HTTPException(403,"请从 Appsmith 内的申请页面访问")
     token=authorization.removeprefix("Bearer ")
     if token!=authorization and matches(r"[A-Za-z0-9_-]{43}",token):
         key=hashlib.sha256(token.encode()).hexdigest()
@@ -45,13 +50,36 @@ def current(authorization:str=Header(default="")):
 
 
 def get_options(t):
-    return inventory(session(t,"query").client("ec2",config=AWS_CONFIG),t["policy"])
+    s=session(t,"query")
+    return products.product(t).inventory(lambda name:s.client(name,config=AWS_CONFIG),t["policy"])
 
 
-def inspect(data,user):
-    require(set(data)=={"target","params"},"仅允许提交表单参数和目标别名")
+def check(ticket,t):
+    p=products.product(t)
+    require(products.of(ticket["action"]) is p,"操作与目标产品不符")
+    p.check_ticket(ticket,t["policy"],get_options(t))
+
+
+def shape(data):
+    require({"target","params"}<=set(data)<={"target","params","action","resource"},"仅允许提交表单参数和目标别名")
+    require("resource" not in data or matches("[0-9a-f]{32}",data["resource"]),"资源编号无效")
+
+
+def inspect(data,user,owner):
+    """Return the target, action, preview and the resource version that a change was checked against."""
+    shape(data)
     t=target(data["target"],user)
-    return t,validate(data["params"],get_options(t))
+    p=products.product(t)
+    action=data.get("action",p.CREATE)
+    require(products.of(action) is p,"操作与目标产品不符")
+    current=seen=None
+    if products.kind(action)=="change":
+        with db() as c:
+            row=resources.owned(c,data.get("resource"),t["policy"],owner,user)
+        current,seen=json.loads(row["config"]),row["last_request"]
+    else:
+        require("resource" not in data,"创建申请不能指定已有资源")
+    return t,action,p.validate(action,data["params"],get_options(t),current),seen
 
 
 def private_repo():
@@ -65,19 +93,20 @@ def private_repo():
 
 def publish(ticket,auto=False,applicant=None):
     rid=ticket["id"]
-    branch="ec2/"+rid
+    p=products.of(ticket["action"])
+    branch=p.NAME+"/"+rid
     path="requests/"+rid+".json"
     file=git("contents/"+path+"?ref="+branch,allow404=True)
     if file is None:
         created=git("contents/"+path,{"branch":"main","new_branch":branch,
-            "content":base64.b64encode(document(ticket)).decode(),"message":"EC2 request "+rid})
+            "content":base64.b64encode(document(ticket)).decode(),"message":p.LABEL+" request "+rid})
         head=created["commit"]["sha"] if auto else None
     else:
         require(base64.b64decode(file["content"])==document(ticket),"分支已被修改")
         head=file.get("last_commit_sha") if auto else None
     if auto:
         require(matches(r"[0-9a-f]{40}(?:[0-9a-f]{24})?",head),"无法锁定申请文件的提交版本")
-    title="EC2 "+ticket["target"]+" / "+ticket["params"]["name"]+" / "+rid
+    title=p.LABEL+" "+ticket["target"]+" / "+p.title(ticket["params"])+" / "+rid
     # Recover a PR if the previous HTTP response was lost.
     page=1
     while True:
@@ -161,54 +190,87 @@ def event(raw,signature,kind):
     return "accepted"
 
 
+FINAL=("Succeeded","Failed","Cancelled","Stopped","Superseded")
+FOLLOW=("queued","planning","approval","applying","review_failed")
+WATCH=86400  # EventBridge may retry a delivery for this long.
+
+
+def executions(cp,name,r):
+    """Every execution of this delivery. S3 events may arrive twice and start two of them."""
+    found=[r["execution"]] if r["execution"] else []
+    kwargs={"pipelineName":name,"maxResults":100}
+    oldest=json.loads(r["ticket"])["created"]-3600
+    while True:
+        page=cp.list_pipeline_executions(**kwargs)
+        rows=page["pipelineExecutionSummaries"]
+        for entry in rows:
+            if entry["pipelineExecutionId"] not in found and any(
+                    x["actionName"]=="Source" and x["revisionId"]==r["version"] for x in entry.get("sourceRevisions",[])):
+                found.append(entry["pipelineExecutionId"])
+        # Newest first, so a page that ends before the request was made is the last useful one.
+        if not page.get("nextToken") or (rows and "startTime" in rows[-1] and rows[-1]["startTime"].timestamp()<oldest):
+            return found
+        kwargs["nextToken"]=page["nextToken"]
+
+
 def pipeline(t,r):
     s=session(t,"query")
     cp=s.client("codepipeline",config=AWS_CONFIG)
     name=t["pipeline"]
-    run=r["execution"]
-    if not run:
-        kwargs={"pipelineName":name,"maxResults":100}
-        while True:
-            page=cp.list_pipeline_executions(**kwargs)
-            for entry in page["pipelineExecutionSummaries"]:
-                if any(x["actionName"]=="Source" and x["revisionId"]==r["version"] for x in entry.get("sourceRevisions",[])):
-                    run=entry["pipelineExecutionId"]
-                    break
-            if run or not page.get("nextToken"):
-                break
-            kwargs["nextToken"]=page["nextToken"]
-    if not run:
+    runs=executions(cp,name,r)
+    if not runs:
         return dict(stage="queued")
-    state=cp.get_pipeline_execution(pipelineName=name,pipelineExecutionId=run)["pipelineExecution"]
-    if state["status"]=="Succeeded":
+    states={}
+    for run in runs:
+        states[run]=cp.get_pipeline_execution(pipelineName=name,pipelineExecutionId=run)["pipelineExecution"]["status"]
+    if "Succeeded" in states.values():
         obj=s.client("s3",config=AWS_CONFIG).get_object(Bucket=t["inbox"],Key="results/"+r["id"]+".json",
             ExpectedBucketOwner=t["policy"]["account"])
         result=json.loads(obj["Body"].read(4096))
-        require(result["request"]==r["id"] and result["sha"]==r["sha"] and result["execution"]==run)
-        return dict(stage="done",execution=run,result=encode(result).decode())
-    acts=cp.list_action_executions(pipelineName=name,filter={"pipelineExecutionId":run})["actionExecutionDetails"]
-    latest={}
-    for a in sorted(acts,key=lambda x:x["startTime"]):
-        latest[a["stageName"]]=a["status"]
-    if state["status"] in ("Failed","Cancelled","Stopped","Superseded"):
-        stage="review_failed" if latest.get("Review")=="Failed" else "failed"
-    elif "Apply" in latest:
-        stage="applying"
-    elif "Review" in latest:
-        stage="approval"
-    else:
-        stage="planning"
-    return dict(stage=stage,execution=run)
+        require(result["request"]==r["id"] and result["sha"]==r["sha"] and states.get(result["execution"])=="Succeeded")
+        return dict(stage="done",execution=result["execution"],result=encode(result).decode())
+    active,ended=[],[]
+    for run,status in states.items():
+        acts=cp.list_action_executions(pipelineName=name,filter={"pipelineExecutionId":run})["actionExecutionDetails"]
+        latest={}
+        for a in sorted(acts,key=lambda x:x["startTime"]):
+            latest[a["stageName"]]=a["status"]
+        if status in FINAL:
+            ended.append((2 if "Apply" in latest else 1 if latest.get("Review")=="Failed" else 0,run))
+        else:
+            active.append((2 if "Apply" in latest else 1 if "Review" in latest else 0,run))
+    # One running execution can still apply, so the request is not over until all have ended.
+    if active:
+        rank,run=max(active,key=lambda x:x[0])
+        return dict(stage=("planning","approval","applying")[rank],execution=run)
+    rank,run=max(ended,key=lambda x:x[0])
+    return dict(stage="review_failed" if rank==1 else "failed",execution=run)
+
+
+def follow(r,ticket):
+    out=pipeline(tracked(ticket["target"]),r)
+    if out["stage"]!="queued":
+        return out
+    now=int(time.time())
+    since=r["delivered"]
+    if since is None:
+        return dict(out,delivered=now)
+    require(now-since<=WATCH+3600,"投递后超过 24 小时没有流水线执行。请核对 AWS 触发规则，处理后由管理员执行 admin.py recheck")
+    if now-since>1800:
+        out["err"]="投递已超过 30 分钟，尚未找到流水线执行，请管理员核对 AWS 触发规则"
+    return out
 
 
 def advance(r):
     ticket=json.loads(r["ticket"])
     stage=r["stage"]
+    if stage in FOLLOW:
+        return follow(r,ticket)
     t=target(ticket["target"],ticket["user"])
     applicant=r["owner"].removeprefix("appsmith:") if r["owner"].startswith("appsmith:") else None
     if applicant and stage in ("auto_pending","merging","delivering","pending","review","await_hook"):
-        sc=settings().get("appsmith_session") or {}
-        require(sc.get("target")==ticket["target"] and sc.get("users",{}).get(applicant)==ticket["user"],
+        principal,allowed=grants(settings()).get(applicant,(None,()))
+        require(principal==ticket["user"] and ticket["target"] in allowed,
                 "Appsmith 申请授权已变更，停止处理")
     require(ticket["policy"]==digest(t["policy"]),"策略已变更，请人工核对")
     auto=stage in ("auto_pending","merging","delivering")
@@ -217,11 +279,11 @@ def advance(r):
         private_repo()
     if stage in ("pending","auto_pending"):
         if auto:
-            check_ticket(ticket,t["policy"],get_options(t))
+            check(ticket,t)
         number,head=publish(ticket,auto,applicant) if applicant else publish(ticket,auto)
         return dict(stage="merging" if auto else "review",pr=number,merge_head=head)
     if stage=="merging":
-        check_ticket(ticket,t["policy"],get_options(t))
+        check(ticket,t)
         return auto_merge(r,ticket)
     if stage=="delivering":
         # The authenticated PR API confirms the merge. No webhook dependency in this mode.
@@ -236,30 +298,44 @@ def advance(r):
             return dict(stage="closed" if pr["state"]=="closed" else "review")
         sha=hook["sha"]
     else:
-        return pipeline(t,r)
+        raise Denied("申请状态异常，请人工核对")
     return deliver(r,t,ticket,sha)
 
 
 def deliver(r,t,ticket,sha):
     merged(r["pr"],sha,ticket)
-    check_ticket(ticket,t["policy"],get_options(t))
+    check(ticket,t)
     resp=requests.post("http://127.0.0.1:9183/deliver",json=dict(pr=r["pr"],sha=sha,ticket=ticket),
         headers={"X-Internal":secret("internal.key")},timeout=65,allow_redirects=False)
     require(resp.status_code!=409,"上传服务拒绝该申请")
     resp.raise_for_status()
-    return dict(stage="queued",sha=sha,version=resp.json()["version"])
+    return dict(stage="queued",sha=sha,version=resp.json()["version"],delivered=int(time.time()))
 
 
 def cycle():
     with db() as c:
-        row=c.execute("""SELECT * FROM jobs WHERE stage NOT IN
-         ('closed','done','failed','review_failed','blocked') AND due<=? ORDER BY due,rowid LIMIT 1""",(time.time(),)).fetchone()
+        # A rejected request is still checked for a day: a late duplicate event could start it again.
+        row=c.execute("""SELECT * FROM jobs WHERE (stage NOT IN ('closed','done','failed','review_failed','blocked')
+         OR (stage='review_failed' AND delivered>?)) AND due<=? ORDER BY due,rowid LIMIT 1""",
+         (time.time()-WATCH,time.time())).fetchone()
     if not row:
         return False
     try:
         updates=advance(row)
-        delay=0 if updates["stage"] in ("merging","delivering") else 30
-        change(row,**updates,due=time.time()+delay,tries=0,err="")
+        delay={"merging":0,"delivering":0,"review_failed":900}.get(updates["stage"],30)
+        change(row,**{"tries":0,"err":"",**updates},due=time.time()+delay)
+    except Exception as e:
+        if row["stage"]!="review_failed":
+            return problem(row,e)
+        # Keep the known result, only the extra check failed.
+        log.warning("Job %s late check: %s",row["id"],type(e).__name__)
+        change(row,due=time.time()+900)
+    return True
+
+
+def problem(row,error):
+    try:
+        raise error
     except Denied as e:
         change(row,stage="blocked",err=str(e))
     except MergePending as e:
@@ -319,7 +395,7 @@ def index():
     html=(Path(__file__).parent/"form.html").read_text(encoding="utf8")
     cfg=settings()
     if "appsmith_session" in cfg:
-        return HTMLResponse("请通过 Appsmith 原页面打开 EC2 申请。",status_code=404)
+        return HTMLResponse("请通过 Appsmith 原页面打开申请。",status_code=404)
     origin=cfg.get("appsmith") or "'none'"
     # Optional single-user tunnel. Never allow an arbitrary HTTP host or wildcard.
     port=cfg.get("appsmith_ssh_port")
@@ -346,8 +422,13 @@ async def hook(request:Request):
 
 @app.get("/api/v2/targets")
 def choices(user=Depends(current)):
-    return {"user":user,"targets":[dict({k:t["policy"][k] for k in ("id","app","environment","site","region")},
-            auto_merge=t.get("auto_merge",False)) for t in targets(user)]}
+    return {"user":user,"targets":[describe(t) for t in targets(user)]}
+
+
+def describe(t):
+    p=products.product(t)
+    return dict({k:t["policy"][k] for k in ("id","app","environment","site","region")},
+                auto_merge=t.get("auto_merge",False),product=p.NAME,actions=sorted(p.ACTIONS))
 
 
 @app.get("/api/v2/options/{key}")
@@ -357,7 +438,7 @@ def options(key:str,user=Depends(current)):
 
 @app.post("/api/v2/preview")
 def preview(data:dict,user=Depends(current)):
-    return inspect(data,user)[1]
+    return inspect(data,user,user)[2]
 
 
 @app.post("/api/v2/requests")
@@ -368,26 +449,31 @@ def create(data:dict,idempotency_key:str=Header(),user=Depends(current),
 
 def save_request(data,idempotency_key,user,expected_merge,owner):
     require(matches("[0-9a-f]{32}",idempotency_key))
+    shape(data)
     def existing(c):
         old=c.execute("SELECT * FROM jobs WHERE owner=? AND idem=?",(owner,idempotency_key)).fetchone()
         if old:
             v=json.loads(old["ticket"])
-            require(encode({"target":v["target"],"params":v["params"]})==encode(data),"重复提交内容不一致")
+            require(encode({k:v.get(k) for k in data})==encode(data) and v.get("resource")==data.get("resource"),
+                    "重复提交内容不一致")
             return {"id":old["id"]}
     with db() as c:
         saved=existing(c)
     if saved:
         return saved
-    t,_=inspect(data,user)
+    t,action,_,seen=inspect(data,user,owner)
     if expected_merge is not None:
         require(expected_merge==("auto" if t.get("auto_merge") else "manual"),
                 "合并方式已变化，请重新登录并核对申请")
-    r=dict(**data,id=uuid.uuid4().hex,user=user,created=int(time.time()),policy=digest(t["policy"]),action="ec2.create.v1")
+    r=dict(data,id=uuid.uuid4().hex,user=user,created=int(time.time()),policy=digest(t["policy"]),action=action)
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
         saved=existing(c)
         if saved:
             return saved
+        if products.kind(action)=="change":
+            # The lock and the request are saved together, so two changes cannot both pass.
+            resources.acquire(c,r["resource"],r["id"],seen)
         c.execute("INSERT INTO jobs(id,owner,idem,ticket,stage) VALUES (?,?,?,?,?)",
                   (r["id"],owner,idempotency_key,encode(r).decode(),"auto_pending" if t.get("auto_merge") else "pending"))
     return {"id":r["id"]}
@@ -398,17 +484,24 @@ def history(user=Depends(current)):
     return owned_history(user,user)
 
 
+@app.get("/api/v2/resources")
+def inventory_rows(user=Depends(current)):
+    with db() as c:
+        return resources.rows(c,user,user,targets(user))
+
+
 def owned_history(user,owner,scope=None):
-    allowed={t["policy"]["id"] for t in targets(user)}
+    allowed={t["policy"]["id"] for t in targets(user)} if scope is None else scope
     with db() as c:
         rows=c.execute("SELECT * FROM jobs WHERE owner=? ORDER BY rowid DESC LIMIT 100",(owner,)).fetchall()
     items=[]
     for r in rows:
         ticket=json.loads(r["ticket"])
-        if ticket["target"] not in allowed or (scope and (ticket["target"]!=scope or ticket["user"]!=user)):
+        if ticket["target"] not in allowed or ticket["user"]!=user:
             continue
         c=settings()
         items.append(dict(id=r["id"],created=ticket["created"],target=ticket["target"],params=ticket["params"],
+            action=ticket["action"],product=products.of(ticket["action"]).NAME,
             stage=r["stage"],pr=r["pr"],url=c["gitea"]+"/"+c["repo"]+"/pulls/"+str(r["pr"]) if r["pr"] else "",
             execution=r["execution"],sha=r["sha"],version=r["version"],
             result=json.loads(r["result"] or "null"),error=r["err"]))
@@ -467,25 +560,37 @@ def verified_email(port,sid):
 
 
 def actor(request:Request):
+    """Return the verified email, its applicant and the targets that account may use."""
     cfg=portal_config(request)
-    if request.headers.get("x-gitprobe-ui")!="ec2" or (request.method=="POST" and (
+    if request.headers.get("x-gitprobe-ui") not in products.NAMES or (request.method=="POST" and (
             request.headers.get("origin")!=cfg["origin"] or
             request.headers.get("content-type","").split(";")[0].strip()!="application/json")):
         raise HTTPException(403,"请在原申请页面操作")
     email=verified_email(cfg["port"],request.cookies.get("SESSION"))
-    principal=cfg["users"].get(email)
+    principal,allowed=grants(settings()).get(email,(None,()))
     if not principal or list(cfg["users"].values()).count(principal)!=1:
         raise HTTPException(403,"该 Appsmith 账号尚未单独授权")
     # Also bind the open form to the identity that loaded it. The header never grants access.
     if request.url.path!=PORTAL+"api/v2/targets" and request.headers.get("x-gitprobe-viewer")!=email:
         raise HTTPException(403,"登录账号已变化，请刷新 Appsmith")
-    return email,principal,target(cfg["target"],principal)
+    rows=[t for t in targets(principal) if t["policy"]["id"] in allowed]
+    if not rows:
+        raise HTTPException(403,"该 Appsmith 账号没有可用的部署目标")
+    return email,principal,rows
+
+
+def granted(auth,alias):
+    t=next((t for t in auth[2] if t["policy"]["id"]==alias),None)
+    require(t,"未授权的部署目标")
+    return t
 
 
 @app.get(PORTAL)
-def session_form(request:Request):
+def session_form(request:Request,product:str="ec2"):
     portal_config(request)
-    html=(Path(__file__).parent/"form.html").read_text(encoding="utf8")
+    if product not in products.NAMES:
+        raise HTTPException(404)
+    html=(Path(__file__).parent/products.get(product).FORM).read_text(encoding="utf8")
     # The session page has no second login form, even in its initial HTML.
     head,tail=html.split('<section id="login"',1)
     html=head+tail.split('</section>',1)[1]
@@ -496,32 +601,34 @@ def session_form(request:Request):
 
 @app.get(PORTAL+"api/v2/targets")
 def session_targets(auth=Depends(actor)):
-    email,user,t=auth
-    row={k:t["policy"][k] for k in ("id","app","environment","site","region")}
-    return {"user":email,"targets":[dict(row,auto_merge=t.get("auto_merge",False))]}
+    return {"user":auth[0],"targets":[describe(t) for t in auth[2]]}
 
 
 @app.get(PORTAL+"api/v2/options/{alias}")
 def session_options(alias:str,auth=Depends(actor)):
-    t=auth[2]
-    require(t["policy"]["id"]==alias,"未授权的部署目标")
-    return get_options(t)
+    return get_options(granted(auth,alias))
 
 
 @app.post(PORTAL+"api/v2/preview")
 def session_preview(data:dict,auth=Depends(actor)):
-    require(data.get("target")==auth[2]["policy"]["id"],"未授权的部署目标")
-    return inspect(data,auth[1])[1]
+    granted(auth,data.get("target"))
+    return inspect(data,auth[1],"appsmith:"+auth[0])[2]
 
 
 @app.post(PORTAL+"api/v2/requests")
 def session_create(data:dict,idempotency_key:str=Header(),expected_merge:str=Header(),auth=Depends(actor)):
-    email,user,t=auth
-    require(data.get("target")==t["policy"]["id"],"未授权的部署目标")
+    email,user,_=auth
+    granted(auth,data.get("target"))
     return save_request(data,idempotency_key,user,expected_merge,"appsmith:"+email)
 
 
 @app.get(PORTAL+"api/v2/requests")
 def session_history(auth=Depends(actor)):
-    email,user,t=auth
-    return owned_history(user,"appsmith:"+email,t["policy"]["id"])
+    email,user,rows=auth
+    return owned_history(user,"appsmith:"+email,{t["policy"]["id"] for t in rows})
+
+
+@app.get(PORTAL+"api/v2/resources")
+def session_resources(auth=Depends(actor)):
+    with db() as c:
+        return resources.rows(c,"appsmith:"+auth[0],auth[1],auth[2])

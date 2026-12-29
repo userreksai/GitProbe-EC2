@@ -1,0 +1,302 @@
+"""Upgrade both installed services (9182, 9183). No AWS or Gitea writes.
+
+The first run accepts b99a629, later runs accept the version that this script installed last.
+"""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.request import build_opener, ProxyHandler
+
+import ops
+import upgrade_appsmith as up
+from upgrade_appsmith import require, hashes
+
+HERE = Path(__file__).resolve().parent
+APP = Path("/opt/gitprobe-ec2")
+CFG = Path("/etc/gitprobe-ec2/catalog.json")
+STATES = [Path("/var/lib/gitprobe-ec2/jobs.sqlite"), Path("/var/lib/gitprobe-ec2-upload/jobs.sqlite")]
+SERVICES = ("gitprobe-ec2-upload.service", "gitprobe-ec2.service")
+BASE = {
+    "common.py": "be12914704374129b578df3942377fa1cfc55712cfafda5ad3b68831ef49dc7b",
+    "git_endpoint.py": "40264a305109234ff27d44188a51409a3d374e8a25b2023c702477a1e7d1aff9",
+    "policy.py": "c3920432a31fefb0578c2822ced19d1b99fcfe8b57a344d25b10d0cf85eb26bd",
+    "api.py": "746fc3acc8df32cb95c4ee03def96fc80b2b608bbe7f3204bbd15d3ba2aa4389",
+    "upload.py": "be7c6112c6cfd38768558c15f22e6ee00f39c5caf82a8824e8ef68fd6de73fb4",
+    "form.html": "71a47f8961d28a9200d32b622c10e173ec9d410bf6bfae5358da6094259e4268",
+    "admin.py": "2beb0098897dcf7d6c907c3afec885b5e35b2e91af859f7064a7891fe66f011f",
+    "preflight.py": "724ecb2103b564342c23fa451f04a6b4ab4d4c4f22bc4ac47088acf62c0a8bfa",
+    "stack.py": "63c09f3fafc2f0d4cdc0be6447751a225442b1d95f74aa01360a943ee4bbda4f",
+    "runner.py": "4252fb1523116e2900d168b9edbf0ceb9b7498f1429a703693fbfada1fe5885d",
+    "main.tf": "bcb46ab6d61c94fb7219525a567fca389edc628df232377744293caadba4478f",
+    "requirements.txt": "aad3f86af13842e6d65e2472f763fe102d1979028e72ae67a7d173fe12af9a29",
+    "appsmith.py": "c3e94b4b4465bd91fe58ccc0394720016cbac538ab7f24599099ae03e548d15a",
+}
+ADDED = ("ops.py", "resources.py", *sorted("products/"+f.name for f in (HERE/"products").glob("*.py")))
+PROFILES = ("query.config", "upload.config")
+CURRENT = "backend-current"  # Name of the backup made by the latest upgrade.
+
+
+def installed(app, extra=()):
+    """Program files that exist now. extra names files of an earlier version."""
+    found = {"products/"+f.name for f in (app/"products").glob("*.py")}
+    files = {}
+    for name in sorted({*BASE, *ADDED, *extra, *found}):
+        f = app/name
+        require(not f.is_symlink() and not f.parent.is_symlink(), "检测到符号链接 "+name)
+        if f.is_file():
+            files[name] = f.read_bytes()
+    return files
+
+
+def latest():
+    """Folder and manifest of the latest upgrade, or (None, None)."""
+    mark = up.BACKUPS/CURRENT
+    if not mark.is_file():
+        return None, None
+    folder = saved(mark.read_text(encoding="ascii").strip())
+    return folder, json.loads((folder/"manifest.json").read_bytes())
+
+
+def saved(name):
+    require(re.fullmatch(r"backend-[a-z0-9_]+", name) and name != CURRENT, "备份编号无效")
+    folder = up.BACKUPS/name
+    require(folder.is_dir() and not folder.is_symlink(), "备份目录不存在")
+    return folder
+
+
+def state(folder, value):
+    ops.replace(folder/"state", value.encode(), 0o600)
+
+
+def plan(app):
+    folder, last = latest()
+    if last:
+        now = (folder/"state").read_text(encoding="ascii")
+        require(now in ("done", "restored"), "上次操作没有完成 "+now+"，请先恢复  sudo python3 -B upgrade_backend.py --rollback "+folder.name)
+    known = last["after"] if last and now == "done" else BASE
+    old = installed(app, known)
+    new = {name: (HERE/name).read_bytes() for name in (*BASE, *ADDED)}
+    have = hashes(old)
+    for name in known:
+        require(name in old, "缺少已安装文件 "+name)
+    if old != new:
+        for name in old:
+            require(have[name] == known.get(name), name+" 与上次安装的版本不同，停止以保留服务器上的修改")
+    for name, data in new.items():
+        if name.endswith(".py"):
+            compile(data, name, "exec")
+    return old, new
+
+
+def place(app, files, names):
+    """Make the installed set match files. names lists every file that may be present."""
+    require(files and set(BASE) <= set(files), "文件清单不完整，未修改")
+    (app/"products").mkdir(mode=0o755, exist_ok=True)
+    # New modules first, so a restart in between never meets a missing import.
+    for name in sorted(files, key=lambda n: n in BASE):
+        f = app/name
+        if f.is_file():
+            up.put(f, files[name])
+        else:
+            ops.replace(f, files[name])
+    for name in set(names)-set(files):
+        (app/name).unlink(missing_ok=True)
+    folder = app/"products"
+    if not any(n.startswith("products/") for n in files):
+        shutil.rmtree(folder/"__pycache__", ignore_errors=True)
+        folder.rmdir()
+
+
+def restart(files):
+    for unit in SERVICES:
+        subprocess.run(["systemctl", "restart", unit], check=True, timeout=120)
+    up.verify({"form.html": files["form.html"], "catalog.json": CFG.read_bytes()})
+    for _ in range(20):
+        try:
+            # Any HTTP answer proves the delivery service loaded. This path has no action.
+            build_opener(ProxyHandler({})).open("http://127.0.0.1:9183/", timeout=2)
+        except HTTPError as e:
+            require(e.code == 404, "9183 返回异常状态")
+            break
+        except OSError:
+            time.sleep(1)
+    else:
+        raise RuntimeError("9183 未启动，请查看 journalctl -u gitprobe-ec2-upload")
+    for unit in SERVICES:
+        subprocess.run(["systemctl", "is-active", "--quiet", unit], check=True)
+    print("OK 9182 和 9183 运行正常")
+
+
+def backup(old, new):
+    up.BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not up.BACKUPS.is_symlink() and (os.name != "posix" or not up.BACKUPS.stat().st_mode & 0o077), "请检查备份目录权限")
+    folder = Path(tempfile.mkdtemp(prefix="backend-", dir=up.BACKUPS))
+    config = {f.name: f.read_bytes() for f in (CFG, *(CFG.parent/n for n in PROFILES)) if f.is_file()}
+    for kind, files in (("files", old), ("config", config)):
+        for name, data in files.items():
+            (folder/kind/name).parent.mkdir(parents=True, exist_ok=True)
+            (folder/kind/name).write_bytes(data)
+    for f in STATES:
+        if f.is_file():
+            with closing(sqlite3.connect(f)) as src, closing(sqlite3.connect(folder/(f.parent.name+".sqlite"))) as dst:
+                src.backup(dst)
+    ops.replace(folder/"manifest.json", json.dumps(dict(before=hashes(old), after=hashes(new), config=hashes(config))).encode(), 0o600)
+    read_backup(folder)
+    return folder
+
+
+def read_backup(folder):
+    """Return the saved files only if every one of them is still intact."""
+    m = json.loads((folder/"manifest.json").read_bytes())
+    out = []
+    for kind, want in (("files", m["before"]), ("config", m["config"])):
+        for name in want:
+            require((folder/kind/name).is_file(), "备份缺少文件 "+name+"，未修改")
+        data = {name: (folder/kind/name).read_bytes() for name in want}
+        require(hashes(data) == want, "备份文件已损坏，未修改")
+        out.append(data)
+    require(set(BASE) <= set(m["before"]) and CFG.name in m["config"], "备份清单不完整，未修改")
+    return m, *out
+
+
+def install(app, old, new):
+    folder = backup(old, new)
+    print("备份", folder)
+    names = {*old, *new}
+    state(folder, "installing")
+    ops.replace(up.BACKUPS/CURRENT, folder.name.encode(), 0o600)
+    try:
+        place(app, new, names)
+        restart(new)
+    except (Exception, KeyboardInterrupt):
+        with ops.shield():
+            print("检查失败，正在恢复旧版本")
+            place(app, old, names)
+            restart(old)
+            state(folder, "restored")
+            print("已恢复旧版本")
+        raise
+    state(folder, "done")
+    print("回滚命令  sudo python3 -B upgrade_backend.py --rollback", folder.name)
+
+
+def record():
+    """Remember a version that is already installed, so that a later upgrade can recognise it."""
+    old, new = plan(APP)
+    require(old == new, "已安装文件与本项目不同，请使用 --install")
+    if latest()[0] is None:
+        folder = backup(old, new)
+        state(folder, "done")
+        ops.replace(up.BACKUPS/CURRENT, folder.name.encode(), 0o600)
+    print("已记录当前安装版本")
+
+
+def unfinished(before, current):
+    """Requests that the old catalog could no longer finish."""
+    old = {t["policy"]["id"]: t["policy"] for t in before["targets"] if t["enabled"] is True}
+    now = {t["policy"]["id"]: t["policy"] for t in current["targets"]}
+    access = ops.grants(before)
+    out = []
+    if not STATES[0].is_file():
+        return out
+    with closing(sqlite3.connect(STATES[0])) as c:
+        rows = c.execute("""SELECT id,owner,ticket,stage FROM jobs WHERE stage NOT IN
+                            ('closed','done','failed','review_failed','blocked')""").fetchall()
+    for rid, owner, ticket, stage in rows:
+        t = json.loads(ticket)
+        email = owner.removeprefix("appsmith:")
+        lost = owner.startswith("appsmith:") and t["target"] not in access.get(email, (None, ()))[1]
+        if t["target"] not in old or old[t["target"]] != now.get(t["target"]) or lost:
+            out.append(rid+" "+t["target"]+" "+stage)
+    return out
+
+
+def regained(before, current):
+    """Access that was withdrawn after the upgrade and would come back."""
+    now = ops.grants(current)
+    return sorted(email+" "+target for email, (user, targets) in ops.grants(before).items()
+                  for target in targets if target not in now.get(email, (None, ()))[1])
+
+
+def rollback(app, name, ask=input):
+    folder = saved(name)
+    last = latest()[0]
+    require(last is None or last == folder, "只能回滚最近一次升级 "+(last.name if last else ""))
+    m, old, config = read_backup(folder)
+    now = installed(app, {*m["before"], *m["after"]})
+    # Files of either version are fine: an interrupted run leaves a mixture.
+    for f, digest in hashes(now).items():
+        require(digest in (m["before"].get(f), m["after"].get(f)), f+" 在升级后被修改，拒绝覆盖")
+    paths = {f: CFG.parent/f for f in config}
+    current = CFG.read_bytes()
+    changed = config[CFG.name] != current
+    if changed:
+        before, after = (json.loads(x.decode("utf-8-sig")) for x in (config[CFG.name], current))
+        rows = unfinished(before, after)
+        require(not rows, "以下申请在旧配置中无法继续，请先处理完成  "+"；".join(rows))
+        print("catalog.json 在升级后有修改，例如新增的账号或授权。旧版本不支持新格式，回滚会恢复升级前的内容")
+        ids = [{t["policy"]["id"] for t in x["targets"]} for x in (before, after)]
+        print("将移除的目标", " ".join(sorted(ids[1]-ids[0])) or "无")
+        print("将恢复的旧授权", "；".join(regained(before, after)) or "无")
+        require(ask("确认恢复请输入 RESTORE ").strip() == "RESTORE", "已取消")
+        (folder/"after").mkdir(exist_ok=True)
+        for f, path in paths.items():
+            if path.is_file():
+                (folder/"after"/f).write_bytes(path.read_bytes())
+    state(folder, "rolling")
+    with ops.shield():
+        if changed:
+            for f, path in paths.items():
+                up.put(path, config[f]) if path.is_file() else ops.replace(path, config[f])
+        place(app, old, {*now, *m["after"]})
+        restart(old)
+        state(folder, "restored")
+        print("已回滚。申请记录保留，未改动数据库")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--check", action="store_true", help="只核对，不修改")
+    group.add_argument("--install", action="store_true")
+    group.add_argument("--rollback", metavar="BACKUP_ID")
+    group.add_argument("--record", action="store_true", help="全新安装后记录版本，供以后升级核对")
+    args = parser.parse_args()
+    require(os.geteuid() == 0, "请使用 sudo python3 -B")
+    os.umask(0o022)
+    with ops.exclusive():
+        execute(args)
+
+
+def execute(args):
+    if args.rollback:
+        rollback(APP, args.rollback)
+        return
+    if args.record:
+        record()
+        return
+    for unit in SERVICES:
+        subprocess.run(["systemctl", "is-active", "--quiet", unit], check=True)
+    old, new = plan(APP)
+    changed = [name for name in new if old.get(name) != new[name]]
+    print("将更新", " ".join(changed) or "无，已是新版本")
+    if args.check or not changed:
+        print("只读核对通过，未修改")
+        return
+    install(APP, old, new)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError, KeyboardInterrupt, EOFError) as error:
+        raise SystemExit("STOP " + (str(error) or "已中断"))

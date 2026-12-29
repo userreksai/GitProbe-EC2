@@ -34,7 +34,7 @@ second@example.org=ops.hk02
 
 如果预检提示已复用现有策略，直接到第 3 步。新增策略标识会改变 AWS CodeBuild 校验的 PolicyHash。脚本仅生成新模板，未授予任何新 AWS 权限。保持现有 IAM 和证书参数，沿用原 gitprobe-ec2-hk 堆栈。
 
-新模板位于服务器 /var/backups/gitprobe-ec2-appsmith/session-plan/stack.json。通过你们既有的受控发布通道交给有权限的 AWS 管理员。不要为查询或投递角色添加 CloudFormation 管理权限。
+新模板位于服务器 /var/backups/gitprobe-ec2-appsmith/session-plan/hk-test/stack.json。通过你们既有的受控发布通道交给有权限的 AWS 管理员。不要为查询或投递角色添加 CloudFormation 管理权限。
 
 如果服务器环境已有获准的 AWS 管理会话且有权读取该模板，管理员也可以在该环境用 AWS CLI 创建变更集。以下示例先核对账号、区域、堆栈名及 EnableApply 仍为 false。若当前没有管理会话或无法访问模板，就沿用现有 AWS 堆栈更新流程，不要向服务器写入长期密钥。
 
@@ -43,7 +43,7 @@ second@example.org=ops.hk02
 set -eu
 export AWS_DEFAULT_REGION=ap-east-1 AWS_PAGER=""
 stack=gitprobe-ec2-hk
-template=/var/backups/gitprobe-ec2-appsmith/session-plan/stack.json
+template=/var/backups/gitprobe-ec2-appsmith/session-plan/hk-test/stack.json
 test -r "$template"
 aws sts get-caller-identity --query Account --output text
 aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0].Parameters'

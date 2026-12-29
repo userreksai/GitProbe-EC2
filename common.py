@@ -4,7 +4,9 @@ from pathlib import Path
 import boto3, requests
 from botocore.config import Config
 from git_endpoint import local_http
-from policy import Denied, check_policy, require, matches, encode, digest
+import products
+from ops import grants
+from policy import Denied, require, matches, encode, digest
 
 ROOT=Path(os.getenv("GP_CONFIG","/etc/gitprobe-ec2"))
 STATE=Path(os.getenv("STATE_DIRECTORY","/var/lib/gitprobe-ec2"))
@@ -36,7 +38,7 @@ def targets(user=None):
             continue
         require(type(t.get("auto_merge", False)) is bool,"auto_merge 必须为布尔值")
         p=t["policy"]
-        check_policy(p)
+        products.product(t).check_policy(p)
         require(p["id"] not in seen,"重复目标")
         seen.add(p["id"])
         for key in ("query","upload"):
@@ -50,6 +52,16 @@ def target(key,user=None):
     rows=list(targets(user))
     t=next((t for t in rows if t["policy"]["id"]==key),None)
     require(t,"无权使用此目标或目标已停用")
+    return t
+
+
+def tracked(key):
+    """A target for read-only follow-up of a request that already reached AWS.
+
+    Later policy, authorization or enabled changes must not hide the real result.
+    """
+    t=next((t for t in settings()["targets"] if t["policy"]["id"]==key),None)
+    require(t and t.get("pipeline") and t.get("inbox"),"目标配置已移除，请在 AWS 核对结果")
     return t
 
 
@@ -109,7 +121,7 @@ def check_pr(pr,number,ticket):
     require(matches(r"[0-9a-f]{32}",ticket["id"]))
     c=settings()
     base,head=pr.get("base") or {},pr.get("head") or {}
-    require(base.get("ref")=="main" and head.get("ref")=="ec2/"+ticket["id"]
+    require(base.get("ref")=="main" and head.get("ref")==products.of(ticket["action"]).NAME+"/"+ticket["id"]
         and (pr.get("user") or {}).get("login")==c["bot"]
         and all((x.get("repo") or {}).get("full_name")==c["repo"] for x in (base,head)),"PR 来源校验失败")
 

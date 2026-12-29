@@ -126,7 +126,7 @@ function summary(){
  let t=selected(targets,"target"),s=spec();
  txt("spec",s?s.cpu+" vCPU　·　"+s.memory+" GiB 内存":"请调整镜像或子网");
  txt("finger","指纹　"+selected(inv.keys,"key").fingerprint);
- draw($("summary"),[["目标",t.app+" / "+t.environment],["区域",t.region],["实例",val("name")||"未命名"],["镜像",image().label],["规格",val("type")],["可用区",subnet().zone],["系统盘",(val("disk")||"—")+" GiB · gp3"],["数量","1 台"]]);
+ draw($("summary"),[["目标",t.id+" / "+t.environment],["区域",t.region],["实例",val("name")||"未命名"],["镜像",image().label],["规格",val("type")],["可用区",subnet().zone],["系统盘",(val("disk")||"—")+" GiB · gp3"],["数量","1 台"]]);
 }
 function compatible(){
  txt("ami",image().id);txt("subid",subnet().id+"　"+subnet().cidr);
@@ -199,7 +199,7 @@ async function list(background=false){
  clearTimeout(pollTimer);
  const seq=++historySeq;
  try{
- const rows=await api("requests");if(seq!==historySeq||$("history").hidden)return;
+ const rows=(await api("requests")).filter(r=>(r.product||"ec2")==="ec2");if(seq!==historySeq||$("history").hidden)return;
  const expanded=new Set([...document.querySelectorAll("#items details[open]")].map(x=>x.dataset.id));
  warn();$("items").replaceChildren();if(!rows.length)$("items").append(el("section","还没有申请记录。"));
  for(let r of rows){
@@ -207,7 +207,7 @@ async function list(background=false){
  if(lastId&&r.id===lastId)n.dataset.recent="true";
  if(r.url){let a=el("a","查看 Gitea PR #"+r.pr+" ↗");a.href=r.url;a.target="_blank";a.rel="noopener noreferrer";n.append(a)}
  if(r.sha)n.append(el("p","合并提交　"+r.sha.slice(0,12)));
- if(r.version)n.append(el("p","已投递 S3　ec2/source.zip　版本 "+r.version));
+ if(r.version)n.append(el("p","已投递 AWS　版本 "+r.version));
  if(r.execution)n.append(el("p","流水线执行 ID　"+r.execution));if(r.error)n.append(el("p",r.error));
  if(r.result)n.append(el("p","实例　"+r.result.instance+"　·　私有地址　"+r.result.private_ip));
  let f=el("details",""),sub=el("div","");f.dataset.id=r.id;f.open=expanded.has(r.id);details(sub,r);f.append(el("summary","查看申请参数"),sub);n.append(f);
@@ -222,8 +222,8 @@ async function list(background=false){
  }catch(e){if(seq===historySeq){txt("histHint","更新失败，请点击刷新状态。");warn(e)}}
 }
 async function start(){
- try{let data=await api("targets");targets=data.targets;if(embedded)viewer=data.user;else show("login",false);show("tabs",true);show("exit",!DEMO&&!embedded);txt("badge",DEMO?"离线演示":data.user);if(!DEMO)$("badge").className="tag ok";
- fill("target",targets,t=>[t.app,t.environment,t.site.toUpperCase()].join(" / "));tab(true);await load()
+ try{let data=await api("targets");targets=data.targets.filter(t=>(t.product||"ec2")==="ec2");if(embedded)viewer=data.user;else show("login",false);show("tabs",true);show("exit",!DEMO&&!embedded);txt("badge",DEMO?"离线演示":data.user);if(!DEMO)$("badge").className="tag ok";
+ fill("target",targets,t=>[t.id,t.environment,t.region].join(" / "));tab(true);await load()
  }catch(e){warn(e)}
 }
 if(!embedded)$("auth").onsubmit=async e=>{e.preventDefault();const btn=$("auth").querySelector("button");if(btn.disabled)return;
