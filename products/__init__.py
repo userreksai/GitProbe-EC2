@@ -8,7 +8,7 @@ from policy import require
 
 NAMES=("ec2",)
 # What both services use. build is only for administrators.
-NEEDS=("NAME","FORM","CREATE","ACTIONS","check_policy","check_ticket","inventory","validate","title","cloud_id")
+NEEDS=("NAME","LABEL","FORM","CREATE","ACTIONS","check_policy","check_ticket","inventory","validate","title","cloud_id")
 
 
 def get(name):

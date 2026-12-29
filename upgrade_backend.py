@@ -141,14 +141,23 @@ def place(app, files, names):
             print("目录未清空，可稍后手动核对", folder)
 
 
-def services(action):
-    subprocess.run(["systemctl", action, *SERVICES], check=True, timeout=180)
+def services(action, units):
+    subprocess.run(["systemctl", action, *units], check=True, timeout=180)
 
 
-def restart(files):
-    for unit in SERVICES:
+def paused():
+    """True when an administrator stopped the delivery service. A crashed one reports failed or activating."""
+    r = subprocess.run(["systemctl", "is-active", SERVICES[0]], stdout=subprocess.PIPE, timeout=20)
+    return r.stdout.strip() == b"inactive"
+
+
+def restart(files, units=SERVICES):
+    for unit in units:
         subprocess.run(["systemctl", "restart", unit], check=True, timeout=120)
     up.verify({"form.html": files["form.html"], "catalog.json": CFG.read_bytes()})
+    if SERVICES[0] not in units:
+        subprocess.run(["systemctl", "is-active", "--quiet", *units], check=True)
+        return
     for _ in range(20):
         try:
             # Any HTTP answer proves the delivery service loaded. This path has no action.
@@ -250,11 +259,23 @@ def unfinished(before, current):
     return out
 
 
+def unconfirmed():
+    """Uploads that may have reached S3 without a recorded version. Older versions do not know this table."""
+    out = set()
+    for f in STATES[1:]:
+        if f.is_file():
+            with closing(sqlite3.connect(f)) as c:
+                if c.execute("SELECT 1 FROM sqlite_master WHERE name='attempts'").fetchone():
+                    out |= {row[0] for row in c.execute("SELECT id FROM attempts")}
+    return out
+
+
 def regained(before, current):
     """Access that was withdrawn after the upgrade and would come back."""
     def effective(cfg):
-        on = {t["policy"]["id"] for t in cfg["targets"] if t["enabled"] is True}
-        return {(email, user, target) for email, (user, targets) in ops.grants(cfg).items() for target in targets & on}
+        on = {t["policy"]["id"]: t["policy"].get("users", ()) for t in cfg["targets"] if t["enabled"] is True}
+        return {(email, user, target) for email, (user, targets) in ops.grants(cfg).items()
+                for target in targets if user in on.get(target, ())}
     return sorted(" ".join(row) for row in effective(before)-effective(current))
 
 
@@ -277,6 +298,7 @@ def rollback(app, name, ask=input):
     def settled():
         rows = unfinished(before, after)
         require(not rows, "以下申请在旧配置中无法继续，请先处理完成  "+"；".join(rows))
+    asked = unconfirmed()
     if changed:
         settled()
         print("将恢复升级前的配置", " ".join(changed))
@@ -284,28 +306,44 @@ def rollback(app, name, ask=input):
         ids = [{t["policy"]["id"] for t in x["targets"]} for x in (before, after)]
         print("将移除的目标", " ".join(sorted(ids[1]-ids[0])) or "无")
         print("将恢复的旧授权", "；".join(regained(before, after)) or "无")
+    if asked:
+        print("以下申请的上传结果未确认，旧版本可能再上传一次。一次性回执会阻止重复创建，请在 AWS 核对  "+" ".join(sorted(asked)))
+    if changed or asked:
         require(ask("确认恢复请输入 RESTORE ").strip() == "RESTORE", "已取消")
+    again = "sudo python3 -B upgrade_backend.py --rollback "+folder.name
     with ops.shield():
-        if changed:
+        # Everything that can fail without touching the services comes first.
+        if (folder/"state").read_text(encoding="ascii") != "rolling":
+            (folder/"after").mkdir(exist_ok=True)
+            for f, path in paths.items():
+                if path.is_file():
+                    (folder/"after"/f).write_bytes(path.read_bytes())
+            # Kept for a repeated run, which finds both services stopped by this one.
+            ops.replace(folder/"paused", b"1" if paused() else b"0", 0o600)
+        units = SERVICES[1:] if (folder/"paused").read_bytes() == b"1" else SERVICES
+        try:
             # No request may arrive between the last check and the restore.
-            services("stop")
-            try:
+            services("stop", SERVICES)
+            if changed:
                 settled()
-            except Exception:
-                services("start")
-                raise
-            if (folder/"state").read_text(encoding="ascii") != "rolling":
-                (folder/"after").mkdir(exist_ok=True)
-                for f, path in paths.items():
-                    if path.is_file():
-                        (folder/"after"/f).write_bytes(path.read_bytes())
-        state(folder, "rolling")
-        for f in changed:
-            up.put(paths[f], config[f]) if paths[f].is_file() else ops.replace(paths[f], config[f])
-        place(app, old, {*now, *m["after"]})
-        restart(old)
+            require(unconfirmed() <= asked, "刚有新的上传未确认，请稍后重新执行  "+again)
+            state(folder, "rolling")
+        except BaseException:
+            print("回滚没有开始，程序和配置未修改，正在恢复服务")
+            services("start", units)
+            raise
+        try:
+            for f in changed:
+                up.put(paths[f], config[f]) if paths[f].is_file() else ops.replace(paths[f], config[f])
+            place(app, old, {*now, *m["after"]})
+            restart(old, units)
+        except BaseException:
+            print("回滚没有完成，服务可能处于停止状态。排除原因后重新执行  "+again)
+            raise
         state(folder, "restored")
         print("已回滚。申请记录保留，未改动数据库")
+        if units != SERVICES:
+            print("9183 在回滚前已暂停，现在保持暂停。恢复投递  sudo systemctl start gitprobe-ec2-upload")
 
 
 def main():

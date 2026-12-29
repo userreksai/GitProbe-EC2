@@ -162,11 +162,15 @@ def deploy(cfn,name,template,params,current,confirm=input,guard=lambda:None):
         why=d.get("StatusReason","")
         if d.get("Status") in ("CREATE_PENDING","CREATE_IN_PROGRESS"):
             raise Denied("变更集仍在生成，未修改 AWS。请稍后重新执行同一条命令") from None
-        cfn.delete_change_set(**ref)
+        # It may have finished right after the last poll. Then it is reviewed below like any other.
+        ready=d.get("Status")=="CREATE_COMPLETE"
+        if not ready:
+            cfn.delete_change_set(**ref)
         if "didn't contain changes" in why or "No updates are to be performed" in why:
             print("模板没有变化，直接检查")
             return False
-        raise Denied("变更集创建失败 "+why) from None
+        if not ready:
+            raise Denied("变更集创建失败 "+why) from None
     rows=[]
     token={}
     while True:
@@ -398,6 +402,8 @@ def main():
         deploy(cfn,name,stack.build({"policy":p}),params,current,guard=guard)
         current=find(cfn,name)
         require(current,"部署后未找到堆栈输出")
+        want,have=params.get("EnableApply"),parameters(current)["EnableApply"]
+        require(want in (None,have),"实际创建开关与要求不一致，要求 "+str(want)+"，实际 "+have+"。请勿恢复投递，先在 CloudFormation 核对")
     print("\n部署检查")
     out,par=outputs(current),parameters(current)
     failed=verify(ses.client,current,p)

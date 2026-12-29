@@ -121,14 +121,14 @@ class Generic(test_flow.Flow):
             api.change(self.row(job),stage=stage)
             self.assertEqual(self.items()[0]["busy"],busy,stage)
         # A late execution of the rejected request must not make it active without its lock.
-        for late in ("approval","done"):
+        for late,advice in (("approval","拒绝"),("applying","执行结果"),("done","Terraform")):
             with common.db() as c:
                 c.execute("UPDATE jobs SET due=0,delivered=? WHERE id=?",(int(time.time()),job))
                 c.execute("UPDATE jobs SET due=9e12 WHERE id<>?",(job,))
             with patch.object(api,"advance",return_value=dict(stage=late,execution="late-1",result="{}")):
                 self.assertTrue(api.cycle())
             self.assertEqual(self.row(job)["stage"],"review_failed")
-            self.assertIn("late-1",self.row(job)["err"])
+            self.assertRegex(self.row(job)["err"],"late-1.*"+advice)
         again=self.post("6",**resize).json()["id"]
         api.change(self.row(job),stage="closed")
         self.assertTrue(self.items()[0]["busy"])
@@ -162,8 +162,8 @@ class Generic(test_flow.Flow):
         self.save()
         rows={t["id"]:t for t in self.client.get("/api/v2/targets").json()["targets"]}
         self.assertEqual((rows["hk-demo"]["site"],rows["hk-test"]["site"]),("",self.p["site"]))
-        del self.demo.cloud_id
-        self.assertRaisesRegex(policy.Denied,"cloud_id",products.get,"demo")
+        del self.demo.cloud_id,self.demo.LABEL
+        self.assertRaisesRegex(policy.Denied,"LABEL cloud_id",products.get,"demo")
 
     def test_pending_shows_every_user(self):
         rid=self.post("1",target="hk-test",params=self.d).json()["id"]
@@ -469,6 +469,7 @@ class Cloud:
         self.status="UPDATE_COMPLETE"
         self.over={}
         self.cn=None
+        self.stuck=False
 
     def stack(self):
         arn="arn:aws:rolesanywhere:"+self.p["region"]+":"+self.p["account"]+":profile/"+UID
@@ -483,11 +484,15 @@ class Cloud:
         m=Mock()
         t=self.template["Resources"]
         if name=="cloudformation":
-            m.get_paginator.return_value.paginate.return_value=[{"Stacks":[self.stack()]}]
+            m.get_paginator.return_value.paginate.side_effect=lambda **kw:[{"Stacks":[self.stack()]}]
             m.describe_stacks.side_effect=lambda **kw:{"Stacks":[self.stack()]}
             m.get_template.return_value={"TemplateBody":self.template}
             m.create_change_set.side_effect=lambda **kw:setattr(self,"sent",kw)
             m.describe_change_set.return_value={"Changes":self.changes}
+            def execute(**kw):
+                if not self.stuck:
+                    self.params={**self.params,**{x["ParameterKey"]:x["ParameterValue"] for x in self.sent["Parameters"] if "ParameterValue" in x}}
+            m.execute_change_set.side_effect=execute
             m.describe_stack_resource.return_value={"StackResourceDetail":{"PhysicalResourceId":"rule"}}
         elif name=="codepipeline":
             stages=[]
@@ -619,7 +624,21 @@ class Onboard(unittest.TestCase):
         cfn.get_waiter.return_value.wait.side_effect=WaiterError("x","y",{})
         cfn.describe_change_set.return_value={"Status":"CREATE_IN_PROGRESS"}
         self.assertRaisesRegex(policy.Denied,"仍在生成",onboard.deploy,cfn,"s",tpl,{},self.cloud.stack())
+        cfn.describe_change_set.return_value={"Status":"CREATE_COMPLETE","ExecutionStatus":"AVAILABLE","Changes":self.cloud.changes}
+        self.assertRaisesRegex(policy.Denied,"已取消",onboard.deploy,cfn,"s",tpl,{},self.cloud.stack(),lambda _:"")
+        cfn.get_waiter.return_value.wait.side_effect=[WaiterError("x","y",{}),None]
+        cfn.delete_change_set.reset_mock()
+        self.assertTrue(onboard.deploy(cfn,"s",tpl,{},self.cloud.stack(),lambda _:"DEPLOY"))
         cfn.delete_change_set.assert_not_called()
+
+    def test_switch_is_read_back(self):
+        self.cloud.stuck=True
+        self.assertRaisesRegex(policy.Denied,"开关与要求不一致",self.run_main,"--apply","off")
+        self.assertNotIn("admin.py add",self.log.getvalue())
+        self.cloud.stuck=False
+        self.run_main("--apply","off")
+        self.assertIn("EnableApply = false",self.log.getvalue())
+        self.assertIn("admin.py add",self.log.getvalue())
 
     def test_risky_updates_turn_creation_off(self):
         off=dict(ParameterKey="EnableApply",ParameterValue="false")
@@ -628,6 +647,7 @@ class Onboard(unittest.TestCase):
         self.assertRaises(policy.Denied,self.run_main)
         self.assertIn(off,self.cloud.sent["Parameters"])
         self.cloud.mode="PARALLEL"
+        self.cloud.params["EnableApply"]="true"
         self.cloud.sent=None
         for extra in (("--scope","account"),("--reselect",)):
             self.assertRaisesRegex(policy.Denied,"分两次",self.run_main,"--apply","on",*extra)
@@ -823,7 +843,7 @@ class Upgrade(unittest.TestCase):
         for k,v in self.old.items():
             (self.app/k).write_bytes(v)
         self.cfg=root/"catalog.json"
-        self.catalog=dict(targets=[dict(enabled=True,policy=dict(id="hk"))],appsmith_session=dict(target="hk",users={"a@x.org":"ops.a"}))
+        self.catalog=dict(targets=[dict(enabled=True,policy=dict(id="hk",users=["ops.a"]))],appsmith_session=dict(target="hk",users={"a@x.org":"ops.a"}))
         self.cfg.write_text(json.dumps(self.catalog))
         (root/"query.config").write_bytes(b"q1")
         db=root/"jobs.sqlite"
@@ -835,8 +855,10 @@ class Upgrade(unittest.TestCase):
         for k,v in [("BASE",ub.hashes(self.old)),("NEWER",ub.hashes(newer)),("CFG",self.cfg),("STATES",[db])]:
             self.enterContext(patch.object(ub,k,v))
         self.enterContext(patch.object(ub.up,"BACKUPS",root/"backups"))
+        self.real_restart,self.real_paused=ub.restart,ub.paused
         self.restart=self.enterContext(patch.object(ub,"restart"))
         self.services=self.enterContext(patch.object(ub,"services"))
+        self.paused=self.enterContext(patch.object(ub,"paused",return_value=False))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
     def folder(self):
@@ -859,7 +881,7 @@ class Upgrade(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as log:
             ub.rollback(self.app,self.folder().name,lambda _:"RESTORE")
         self.assertIn("a@x.org ops.a hk",log.getvalue())
-        self.services.assert_called_once_with("stop")
+        self.services.assert_called_once_with("stop",ub.SERVICES)
         self.assertEqual(ub.installed(self.app),self.old)
         self.assertEqual((self.cfg.read_bytes(),(self.cfg.parent/"query.config").read_bytes()),(before,b"q1"))
         self.assertFalse((self.app/"products").exists())
@@ -918,11 +940,92 @@ class Upgrade(unittest.TestCase):
         self.assertEqual((self.cfg.read_bytes(),q.read_bytes()),(before,b"q1"))
         self.assertEqual((self.folder()/"after"/"query.config").read_bytes(),b"q2")
 
+    def test_error_before_the_first_change_starts_services(self):
+        ub.install(self.app,*ub.plan(self.app))
+        new,name=ub.installed(self.app),self.folder().name
+        self.cfg.write_text(json.dumps(dict(self.catalog,extra=1)))
+        self.restart.reset_mock()
+        real=ops.replace
+        def full(path,data,mode=0o644):
+            if path.name==target:
+                raise OSError("disk full")
+            real(path,data,mode)
+        for target,calls in (("paused",[]),("state",["stop","start"])):
+            self.services.reset_mock()
+            with patch.object(ub.ops,"replace",full):
+                self.assertRaises(OSError,ub.rollback,self.app,name,lambda _:"RESTORE")
+            self.assertEqual([c.args[0] for c in self.services.call_args_list],calls)
+        self.services.reset_mock()
+        self.services.side_effect=[ub.subprocess.TimeoutExpired("systemctl",180),None]
+        self.assertRaises(ub.subprocess.TimeoutExpired,ub.rollback,self.app,name,lambda _:"RESTORE")
+        self.assertEqual([c.args[0] for c in self.services.call_args_list],["stop","start"])
+        self.assertEqual((ub.installed(self.app),(self.folder()/"state").read_text()),(new,"done"))
+        self.restart.assert_not_called()
+
+    def test_paused_delivery_stays_paused(self):
+        ub.install(self.app,*ub.plan(self.app))
+        name=self.folder().name
+        self.paused.return_value=True
+        self.restart.side_effect=RuntimeError("down")
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertRaises(RuntimeError,ub.rollback,self.app,name)
+        self.assertIn("--rollback "+name,log.getvalue())
+        # The repeated run remembers the state from before the first one.
+        self.restart.side_effect=None
+        self.paused.side_effect=AssertionError("not asked again")
+        ub.rollback(self.app,name)
+        self.assertEqual(self.restart.call_args.args[1],ub.SERVICES[1:])
+
+    def test_stopped_by_an_interrupted_run_is_started(self):
+        ub.install(self.app,*ub.plan(self.app))
+        name=self.folder().name
+        self.restart.side_effect=RuntimeError("down")
+        self.assertRaises(RuntimeError,ub.rollback,self.app,name)
+        self.restart.side_effect=None
+        self.paused.return_value=True
+        ub.rollback(self.app,name)
+        self.assertEqual(self.restart.call_args.args[1],ub.SERVICES)
+
+    def test_unconfirmed_uploads_are_shown(self):
+        sent=self.cfg.parent/"upload.sqlite"
+        with contextlib.closing(sqlite3.connect(sent)) as c, c:
+            c.execute("CREATE TABLE deliveries(id,hash,version)")
+        with patch.object(ub,"STATES",[self.db,sent]):
+            ub.install(self.app,*ub.plan(self.app))
+            name=self.folder().name
+            self.assertEqual(ub.unconfirmed(),set())
+            with contextlib.closing(sqlite3.connect(sent)) as c, c:
+                c.execute("CREATE TABLE attempts(id,hash)")
+                c.execute("INSERT INTO attempts VALUES ('r9','h')")
+            def more(_):
+                with contextlib.closing(sqlite3.connect(sent)) as c, c:
+                    c.execute("INSERT INTO attempts VALUES ('r10','h')")
+                return "RESTORE"
+            self.assertRaisesRegex(ValueError,"已取消",ub.rollback,self.app,name,lambda _:"")
+            self.assertRaisesRegex(ValueError,"新的上传",ub.rollback,self.app,name,more)
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                ub.rollback(self.app,name,lambda _:"RESTORE")
+            self.assertIn("r10 r9",log.getvalue())
+        self.assertEqual(ub.installed(self.app),self.old)
+
+    def test_service_commands(self):
+        run=Mock()
+        with patch.object(ub.subprocess,"run",run):
+            for text,want in ((b"inactive\n",True),(b"active\n",False),(b"failed\n",False),(b"activating\n",False)):
+                run.return_value.stdout=text
+                self.assertEqual(self.real_paused(),want)
+            run.reset_mock()
+            with patch.object(ub.up,"verify"),patch.object(ub,"build_opener") as http:
+                self.real_restart({"form.html":b""},ub.SERVICES[1:])
+        http.assert_not_called()
+        self.assertNotIn(ub.SERVICES[0],str(run.call_args_list))
+
     def test_regained_access(self):
-        off,other=copy.deepcopy(self.catalog),copy.deepcopy(self.catalog)
+        off,other,removed=(copy.deepcopy(self.catalog) for _ in range(3))
+        removed["targets"][0]["policy"]["users"]=[]
         off["targets"][0]["enabled"]=False
         other["appsmith_session"]["users"]["a@x.org"]="ops.b"
-        for now in (off,other):
+        for now in (off,other,removed):
             self.assertEqual(ub.regained(self.catalog,now),["a@x.org ops.a hk"])
         self.assertEqual(ub.regained(self.catalog,self.catalog),[])
 

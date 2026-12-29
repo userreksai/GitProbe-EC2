@@ -328,7 +328,9 @@ def cycle():
         updates=advance(row)
         if row["stage"]=="review_failed"!=updates["stage"] and products.kind(json.loads(row["ticket"])["action"])=="change":
             # Its lock was released and another change may hold it now.
-            updates=dict(stage="review_failed",err="审批拒绝后又出现流水线执行 "+updates["execution"]+"，请管理员在 AWS 核对并拒绝")
+            advice={"done":"且已执行成功，请管理员核对实际资源和 Terraform 状态","planning":"，请管理员在 AWS 拒绝",
+                    "approval":"，请管理员在 AWS 拒绝"}.get(updates["stage"],"且已进入执行阶段，请管理员核对执行结果和实际资源")
+            updates=dict(stage="review_failed",err="审批拒绝后又出现流水线执行 "+updates["execution"]+advice)
         delay={"merging":0,"delivering":0,"review_failed":900}.get(updates["stage"],30)
         change(row,**{"tries":0,"err":"",**updates},due=time.time()+delay)
     except Exception as e:
