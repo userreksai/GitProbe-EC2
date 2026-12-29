@@ -19,6 +19,15 @@ def digest(obj):
     return hashlib.sha256(encode(obj)).hexdigest()
 
 
+def unordered(value):
+    """AWS may return the same lists in another order. Use only where the order has no meaning."""
+    if isinstance(value, dict):
+        return {k: unordered(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return sorted((unordered(v) for v in value), key=encode)
+    return value
+
+
 def matches(pattern, value):
     return isinstance(value, str) and bool(re.fullmatch(pattern, value))
 
@@ -114,7 +123,7 @@ def inventory(ec2,p):
             if any(any(z["CidrIp"]=="0.0.0.0/0" for z in r.get("IpRanges",[])) or
                    any(z["CidrIpv6"]=="::/0" for z in r.get("Ipv6Ranges",[])) for r in g["IpPermissions"]):
                 continue
-            groups.append(dict(id=g["GroupId"],label=g["GroupName"],rules=digest(g["IpPermissions"])))
+            groups.append(dict(id=g["GroupId"],label=g["GroupName"],rules=digest(unordered(g["IpPermissions"]))))
         if groups and subs:
             out["networks"].append(dict(id=v,label=n["label"],subnets=sorted(subs,key=lambda i:i["id"]),
                 groups=sorted(groups,key=lambda i:i["id"])))

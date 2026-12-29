@@ -53,23 +53,28 @@ def send(t,p,product,data):
     s=session(t,"upload").client("s3",config=PUT_CONFIG)
     with db() as con:
         con.execute("CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY, hash TEXT, version TEXT)")
+        # Apart from deliveries, because an older version of this service would take a row without a version as delivered.
+        con.execute("CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, hash TEXT)")
         old=con.execute("SELECT * FROM deliveries WHERE id=?",(rid,)).fetchone()
         if old:
             require(old["hash"]==digest(data))
-            if old["version"]:
-                return old["version"]
+            return old["version"]
+        tried=con.execute("SELECT * FROM attempts WHERE id=?",(rid,)).fetchone()
+        if tried:
+            require(tried["hash"]==digest(data))
         else:
-            # Saved before the upload. A row without a version means its outcome is unknown.
-            con.execute("INSERT INTO deliveries VALUES (?,?,NULL)",(rid,digest(data)))
+            # Saved before the upload. Without a delivery its outcome is unknown.
+            con.execute("INSERT INTO attempts VALUES (?,?)",(rid,digest(data)))
     key=product.NAME+"/source.zip"
     body=package(data)
-    version=stored(s,t["inbox"],key,body,p["account"]) if old else None
+    version=stored(s,t["inbox"],key,body,p["account"]) if tried else None
     if not version:
         version=s.put_object(Bucket=t["inbox"],Key=key,Body=body,
             ServerSideEncryption="AES256",ExpectedBucketOwner=p["account"],ContentType="application/zip")["VersionId"]
     require(version and version!="null","未启用版本控制")
     with db() as con:
-        con.execute("UPDATE deliveries SET version=? WHERE id=?",(version,rid))
+        con.execute("INSERT INTO deliveries VALUES (?,?,?)",(rid,digest(data),version))
+        con.execute("DELETE FROM attempts WHERE id=?",(rid,))
     return version
 
 

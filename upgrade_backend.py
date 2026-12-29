@@ -49,6 +49,10 @@ NEWER = {
     "runner.py": "bb44d60fb368b48b063c8e8000d804867a19ec37dca8865215e50e7466c4098f",
     "live_options.py": "197fb861c96753db93518b4349e9547c23f541b1f27d6d374b91fe21a96e960b",
 }
+# Same code as BASE apart from one comment. Hosts installed before 2026-12-28 still have it.
+EARLIER = {
+    "git_endpoint.py": "0b8ef0f0f12a94a51affd2951d6cf21f82b56e486248f6ac5bb2a4e4e501ce89",
+}
 ADDED = ("live_options.py", "ops.py", "resources.py", *sorted("products/"+f.name for f in (HERE/"products").glob("*.py")))
 PROFILES = ("query.config", "upload.config")
 CURRENT = "backend-current"  # Name of the backup made by the latest upgrade.
@@ -94,9 +98,11 @@ def plan(app):
     if last and now == "done":
         known = {name: {value} for name, value in last["after"].items()}
     else:
-        known = {name: {value} for name, value in BASE.items()}
-        for name, value in NEWER.items():
-            known.setdefault(name, set()).add(value)
+        known = {}
+        # After a rollback the installed files are those saved before that upgrade.
+        for files in (BASE, NEWER, EARLIER, last["before"] if last else {}):
+            for name, value in files.items():
+                known.setdefault(name, set()).add(value)
     old = installed(app, known)
     new = {name: (HERE/name).read_bytes() for name in (*BASE, *ADDED)}
     have = hashes(old)
@@ -128,7 +134,15 @@ def place(app, files, names):
     folder = app/"products"
     if not any(n.startswith("products/") for n in files):
         shutil.rmtree(folder/"__pycache__", ignore_errors=True)
-        folder.rmdir()
+        try:
+            folder.rmdir()
+        except OSError:
+            # A leftover file here is harmless and must not stop the services from starting.
+            print("目录未清空，可稍后手动核对", folder)
+
+
+def services(action):
+    subprocess.run(["systemctl", action, *SERVICES], check=True, timeout=180)
 
 
 def restart(files):
@@ -229,7 +243,8 @@ def unfinished(before, current):
     for rid, owner, ticket, stage in rows:
         t = json.loads(ticket)
         email = owner.removeprefix("appsmith:")
-        lost = owner.startswith("appsmith:") and t["target"] not in access.get(email, (None, ()))[1]
+        user, targets = access.get(email, (None, ()))
+        lost = owner.startswith("appsmith:") and (t["target"] not in targets or t["user"] != user)
         if t["target"] not in old or old[t["target"]] != now.get(t["target"]) or lost:
             out.append(rid+" "+t["target"]+" "+stage)
     return out
@@ -237,9 +252,10 @@ def unfinished(before, current):
 
 def regained(before, current):
     """Access that was withdrawn after the upgrade and would come back."""
-    now = ops.grants(current)
-    return sorted(email+" "+target for email, (user, targets) in ops.grants(before).items()
-                  for target in targets if target not in now.get(email, (None, ()))[1])
+    def effective(cfg):
+        on = {t["policy"]["id"] for t in cfg["targets"] if t["enabled"] is True}
+        return {(email, user, target) for email, (user, targets) in ops.grants(cfg).items() for target in targets & on}
+    return sorted(" ".join(row) for row in effective(before)-effective(current))
 
 
 def rollback(app, name, ask=input):
@@ -253,25 +269,39 @@ def rollback(app, name, ask=input):
         require(digest in (m["before"].get(f), m["after"].get(f)), f+" 在升级后被修改，拒绝覆盖")
     paths = {f: CFG.parent/f for f in config}
     current = CFG.read_bytes()
-    changed = config[CFG.name] != current
-    if changed:
-        before, after = (json.loads(x.decode("utf-8-sig")) for x in (config[CFG.name], current))
+    # The catalog goes last: it names the profiles, so they must be in place before it.
+    changed = sorted((f for f, path in paths.items() if not path.is_file() or path.read_bytes() != config[f]),
+                     key=lambda f: f == CFG.name)
+    before, after = (json.loads(x.decode("utf-8-sig")) for x in (config[CFG.name], current))
+
+    def settled():
         rows = unfinished(before, after)
         require(not rows, "以下申请在旧配置中无法继续，请先处理完成  "+"；".join(rows))
-        print("catalog.json 在升级后有修改，例如新增的账号或授权。旧版本不支持新格式，回滚会恢复升级前的内容")
+    if changed:
+        settled()
+        print("将恢复升级前的配置", " ".join(changed))
+        print("这些配置在升级后有修改，例如新增的账号或授权。旧版本不支持新格式，回滚会恢复升级前的内容")
         ids = [{t["policy"]["id"] for t in x["targets"]} for x in (before, after)]
         print("将移除的目标", " ".join(sorted(ids[1]-ids[0])) or "无")
         print("将恢复的旧授权", "；".join(regained(before, after)) or "无")
         require(ask("确认恢复请输入 RESTORE ").strip() == "RESTORE", "已取消")
-        (folder/"after").mkdir(exist_ok=True)
-        for f, path in paths.items():
-            if path.is_file():
-                (folder/"after"/f).write_bytes(path.read_bytes())
-    state(folder, "rolling")
     with ops.shield():
         if changed:
-            for f, path in paths.items():
-                up.put(path, config[f]) if path.is_file() else ops.replace(path, config[f])
+            # No request may arrive between the last check and the restore.
+            services("stop")
+            try:
+                settled()
+            except Exception:
+                services("start")
+                raise
+            if (folder/"state").read_text(encoding="ascii") != "rolling":
+                (folder/"after").mkdir(exist_ok=True)
+                for f, path in paths.items():
+                    if path.is_file():
+                        (folder/"after"/f).write_bytes(path.read_bytes())
+        state(folder, "rolling")
+        for f in changed:
+            up.put(paths[f], config[f]) if paths[f].is_file() else ops.replace(paths[f], config[f])
         place(app, old, {*now, *m["after"]})
         restart(old)
         state(folder, "restored")

@@ -357,13 +357,13 @@ def switch(directory,old,new,origin,image):
         check_routes(PORT,origin,True)
     except (Exception,KeyboardInterrupt) as exc:
         reason="收到中断信号" if isinstance(exc,KeyboardInterrupt) else str(exc) or type(exc).__name__
-        print("切换未通过，开始恢复原服务，期间忽略 Ctrl+C。原因",reason,flush=True)
-        try:
-            with ops.shield():
+        with ops.shield():
+            print("切换未通过，开始恢复原服务，期间忽略 Ctrl+C。原因",reason,flush=True)
+            try:
                 restore(directory)
-        except (Exception,KeyboardInterrupt):
-            print("回滚未确认，保留备份",directory,"。先运行 --status，原服务恢复后可用 --finish-rollback 核验。",flush=True)
-            raise
+            except (Exception,KeyboardInterrupt):
+                print("回滚未确认，保留备份",directory,"。先运行 --status，原服务恢复后可用 --finish-rollback 核验。",flush=True)
+                raise
         if isinstance(exc,KeyboardInterrupt):
             raise SystemExit("切换已中断，原服务已恢复。") from None
         raise

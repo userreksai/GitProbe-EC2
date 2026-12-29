@@ -140,8 +140,8 @@ def change(paths, old, new):
     try:
         install(paths, new)
     except (Exception, KeyboardInterrupt):
-        print("部署检查失败，正在恢复升级前的三个文件")
         with ops.shield():
+            print("部署检查失败，正在恢复升级前的三个文件")
             install(paths, old)
             print("已恢复旧版本")
         raise

@@ -61,7 +61,7 @@ def check(ticket,t):
 
 
 def shape(data):
-    require({"target","params"}<=set(data)<={"target","params","action","resource"},"仅允许提交表单参数和目标别名")
+    require({"target","params"}<=set(data)<={"target","params","action","resource","resource_version"},"仅允许提交表单参数和目标别名")
     require("resource" not in data or matches("[0-9a-f]{32}",data["resource"]),"资源编号无效")
 
 
@@ -78,8 +78,12 @@ def inspect(data,user,owner):
             row=resources.owned(c,data.get("resource"),t["policy"],owner,user)
         current,seen=json.loads(row["config"]),row["last_request"]
     else:
-        require("resource" not in data,"创建申请不能指定已有资源")
-    return t,action,p.validate(action,data["params"],get_options(t),current),seen
+        require("resource" not in data and "resource_version" not in data,"创建申请不能指定已有资源")
+    result=p.validate(action,data["params"],get_options(t),current)
+    if seen:
+        # The form sends this back, so a change is applied to the configuration that was shown.
+        result=dict(result,resource_version=seen)
+    return t,action,result,seen
 
 
 def private_repo():
@@ -322,6 +326,9 @@ def cycle():
         return False
     try:
         updates=advance(row)
+        if row["stage"]=="review_failed"!=updates["stage"] and products.kind(json.loads(row["ticket"])["action"])=="change":
+            # Its lock was released and another change may hold it now.
+            updates=dict(stage="review_failed",err="审批拒绝后又出现流水线执行 "+updates["execution"]+"，请管理员在 AWS 核对并拒绝")
         delay={"merging":0,"delivering":0,"review_failed":900}.get(updates["stage"],30)
         change(row,**{"tries":0,"err":"",**updates},due=time.time()+delay)
     except Exception as e:
@@ -427,7 +434,7 @@ def choices(user=Depends(current)):
 
 def describe(t):
     p=products.product(t)
-    return dict({k:t["policy"][k] for k in ("id","app","environment","site","region")},
+    return dict({k:t["policy"].get(k,"") for k in ("id","app","environment","site","region")},
                 auto_merge=t.get("auto_merge",False),product=p.NAME,actions=sorted(p.ACTIONS))
 
 
@@ -465,6 +472,7 @@ def save_request(data,idempotency_key,user,expected_merge,owner):
     if expected_merge is not None:
         require(expected_merge==("auto" if t.get("auto_merge") else "manual"),
                 "合并方式已变化，请重新登录并核对申请")
+    require(data.get("resource_version")==seen,"资源配置在预览后已更新，请重新预览后提交")
     r=dict(data,id=uuid.uuid4().hex,user=user,created=int(time.time()),policy=digest(t["policy"]),action=action)
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -592,8 +600,9 @@ def session_form(request:Request,product:str="ec2"):
         raise HTTPException(404)
     html=(Path(__file__).parent/products.get(product).FORM).read_text(encoding="utf8")
     # The session page has no second login form, even in its initial HTML.
-    head,tail=html.split('<section id="login"',1)
-    html=head+tail.split('</section>',1)[1]
+    head,found,tail=html.partition('<section id="login"')
+    if found:
+        html=head+tail.split('</section>',1)[1]
     return HTMLResponse(html,headers={"Cache-Control":"private, no-store","Referrer-Policy":"no-referrer",
         "Content-Security-Policy":"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
         "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"})

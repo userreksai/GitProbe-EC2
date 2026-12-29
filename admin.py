@@ -213,12 +213,23 @@ def recheck(path,rid,ask=input):
         require(row[0] in ("blocked","failed","review_failed"),"申请仍在自动跟踪")
         print("申请",rid,"状态",row[0],"S3 版本",row[1],row[2])
         require(ask("重新查询 AWS 结果，不会重新投递。请输入 RECHECK ").strip()=="RECHECK","已取消")
-        if row[0]=="review_failed":
-            # Its lock was released, so a change must not become active again.
-            action=json.loads(c.execute("SELECT ticket FROM jobs WHERE id=?",(rid,)).fetchone()[0])["action"]
-            require(products.kind(action)=="create","变更申请已释放锁，请在 AWS 核对")
+        ticket=json.loads(c.execute("SELECT ticket FROM jobs WHERE id=?",(rid,)).fetchone()[0])
+        if products.kind(ticket["action"])=="change":
+            # Without its lock a change must not become active again.
+            held=c.execute("SELECT 1 FROM resources WHERE id=? AND lock=?",(ticket["resource"],rid)).fetchone()
+            require(held,"变更申请已释放锁，请在 AWS 核对")
         c.execute("UPDATE jobs SET stage='queued',execution=NULL,due=0,tries=0,err='',delivered=? WHERE id=?",(int(time.time()),rid))
         print("已恢复跟踪")
+
+
+def pending(path):
+    """Unfinished requests of all users. The form only shows a user their own."""
+    with closing(sqlite3.connect(path,timeout=10)) as c:
+        rows=c.execute("""SELECT id,ticket,stage FROM jobs WHERE stage NOT IN
+                          ('closed','done','failed','review_failed','blocked') ORDER BY rowid""").fetchall()
+    for rid,ticket,stage in rows:
+        print(rid,json.loads(ticket)["target"],stage)
+    print("未完成的申请",len(rows))
 
 
 def locks(path,rid=None,ask=input):
@@ -252,7 +263,7 @@ if __name__=="__main__":
     for key in ("query_anchor","upload_anchor"):
         s.add_argument(key,nargs="?")
     s.add_argument("--certdir",help="证书子目录。不填则沿用此目标现有路径")
-    for cmd,arg in (("add","line"),("locks",None),("unlock","resource"),("recheck","request")):
+    for cmd,arg in (("add","line"),("pending",None),("locks",None),("unlock","resource"),("recheck","request")):
         s=sub.add_parser(cmd)
         if arg:
             s.add_argument(arg)
@@ -262,6 +273,8 @@ if __name__=="__main__":
         with ops.exclusive():
             if a.cmd=="add":
                 add(a.config,a.line,db=a.db)
+            elif a.cmd=="pending":
+                pending(a.db)
             elif a.cmd in ("locks","unlock"):
                 locks(a.db,a.resource if a.cmd=="unlock" else None)
             elif a.cmd=="recheck":

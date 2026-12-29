@@ -7,11 +7,16 @@ import importlib
 from policy import require
 
 NAMES=("ec2",)
+# What both services use. build is only for administrators.
+NEEDS=("NAME","FORM","CREATE","ACTIONS","check_policy","check_ticket","inventory","validate","title","cloud_id")
 
 
 def get(name):
     require(name in NAMES,"未支持的产品")
-    return importlib.import_module("products."+name)
+    p=importlib.import_module("products."+name)
+    missing=[k for k in NEEDS if not hasattr(p,k)]
+    require(not missing,"产品模块 "+name+" 缺少 "+" ".join(missing))
+    return p
 
 
 def product(t):

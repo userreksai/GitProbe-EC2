@@ -1,5 +1,5 @@
 """Discover read-only EC2 form choices. These data never authorize a launch."""
-from policy import digest, label
+from policy import digest, label, unordered
 
 CANONICAL = "099720109477"
 AMIS = [
@@ -106,7 +106,7 @@ def networks(ec2,account,first=None):
                    any(x.get("CidrIpv6")=="::/0" for x in r.get("Ipv6Ranges",[]))
                    for r in g.get("IpPermissions",[]))
         v["groups"].append(dict(id=g["GroupId"],label=g["GroupName"],blocked="存在全网入站规则" if public else "",
-                                rules=digest(g.get("IpPermissions",[]))))
+                                rules=digest(unordered(g.get("IpPermissions",[])))))
     for n in result.values():
         for k in ("subnets","groups"):
             n[k].sort(key=lambda item:(bool(item["blocked"]),item["id"]))

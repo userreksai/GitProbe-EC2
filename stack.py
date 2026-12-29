@@ -82,7 +82,7 @@ def build(t):
     for k,rules in [
         ("Query",[read,allow("codepipeline:ListPipelineExecutions codepipeline:GetPipelineExecution codepipeline:ListActionExecutions",pipeline),
                   allow("s3:GetObject",results)]),
-        ("Upload",[allow("s3:PutObject",source),allow("s3:ListBucketVersions",att("Inbox"))])]:
+        ("Upload",[allow("s3:PutObject",source),allow("s3:ListBucketVersions",att("Inbox"),{"StringEquals":{"s3:prefix":"ec2/source.zip"}})])]:
         # Keep a trust anchor that is already in use, otherwise create it from the CA certificate.
         conditions["New"+k+"Anchor"]={"Fn::Equals":[ref(k+"AnchorId"),""]}
         put(k+"Anchor","RolesAnywhere::TrustAnchor",Name=sub("$"+"{AWS::StackName}-"+k),Enabled=True,

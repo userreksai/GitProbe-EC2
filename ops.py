@@ -81,11 +81,12 @@ def shield():
 
 def replace(path,data,mode=0o644):
     """Write a whole file or nothing."""
-    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+    f=tempfile.NamedTemporaryFile(dir=path.parent,delete=False)
     try:
+        with f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(f.name,mode)
         os.replace(f.name,path)
     finally:

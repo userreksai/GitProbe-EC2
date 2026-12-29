@@ -53,6 +53,12 @@ class Generic(test_flow.Flow):
         with common.db() as c:
             return c.execute("SELECT * FROM jobs WHERE id=?",(rid,)).fetchone()
 
+    def seen(self,body):
+        """The body with the version that the preview returned."""
+        r=self.client.post("/api/v2/preview",json={k:v for k,v in body.items() if k!="resource_version"})
+        self.assertEqual(r.status_code,200,r.text)
+        return dict(body,resource_version=r.json()["resource_version"])
+
     def finish(self,rid,**kw):
         api.change(self.row(rid),stage="done",result=policy.encode(dict(instance="d-1",module="m1",**kw)).decode())
 
@@ -101,6 +107,9 @@ class Generic(test_flow.Flow):
         self.assertEqual((r["state_bucket"],r["state_key"],r["template"]),("demo-state","demo/"+rid+"/terraform.tfstate","m1"))
         for bad in [dict(resource="f"*32),dict(resource=None),dict(resource={"x":1}),dict(target="hk-test")]:
             self.assertEqual(self.post("3",**{**resize,**bad}).status_code,409,bad)
+        self.assertEqual(self.post("3",**resize).status_code,409)
+        resize=self.seen(resize)
+        self.assertEqual(resize["resource_version"],rid)
         first=self.post("4",**resize)
         self.assertEqual(first.status_code,200,first.text)
         self.assertEqual(self.post("4",**resize).json(),first.json())
@@ -111,16 +120,29 @@ class Generic(test_flow.Flow):
         for stage,busy in [("applying",True),("failed",True),("blocked",True),("review_failed",False)]:
             api.change(self.row(job),stage=stage)
             self.assertEqual(self.items()[0]["busy"],busy,stage)
+        # A late execution of the rejected request must not make it active without its lock.
+        for late in ("approval","done"):
+            with common.db() as c:
+                c.execute("UPDATE jobs SET due=0,delivered=? WHERE id=?",(int(time.time()),job))
+                c.execute("UPDATE jobs SET due=9e12 WHERE id<>?",(job,))
+            with patch.object(api,"advance",return_value=dict(stage=late,execution="late-1",result="{}")):
+                self.assertTrue(api.cycle())
+            self.assertEqual(self.row(job)["stage"],"review_failed")
+            self.assertIn("late-1",self.row(job)["err"])
         again=self.post("6",**resize).json()["id"]
         api.change(self.row(job),stage="closed")
         self.assertTrue(self.items()[0]["busy"])
         self.finish(again)
         self.assertEqual((self.items()[0]["config"],self.items()[0]["busy"]),({"size":2},False))
+        # Another change finished after this preview.
+        r=self.post("7",**resize)
+        self.assertEqual((r.status_code,r.json()["detail"]),(409,"资源配置在预览后已更新，请重新预览后提交"))
+        self.assertEqual(self.post("8",target="hk-demo",params={"size":1},resource_version=rid).status_code,409)
 
     def test_unlock_needs_a_stopped_job(self):
         rid=self.post("1",target="hk-demo",params={"size":1}).json()["id"]
         self.finish(rid)
-        job=self.post("2",target="hk-demo",action="demo.resize.v1",resource=rid,params={"size":2}).json()["id"]
+        job=self.post("2",**self.seen(dict(target="hk-demo",action="demo.resize.v1",resource=rid,params={"size":2}))).json()["id"]
         db=common.STATE/"jobs.sqlite"
         self.assertRaises(policy.Denied,admin.locks,db,rid,lambda _:"UNLOCK")
         api.change(self.row(job),stage="failed")
@@ -128,6 +150,26 @@ class Generic(test_flow.Flow):
         self.assertTrue(self.items()[0]["busy"])
         admin.locks(db,rid,lambda _:"UNLOCK")
         self.assertFalse(self.items()[0]["busy"])
+        with common.db() as c:
+            c.execute("UPDATE jobs SET version='v1' WHERE id=?",(job,))
+        self.assertRaisesRegex(policy.Denied,"已释放锁",admin.recheck,db,job,lambda _:"RECHECK")
+
+    def test_minimal_product(self):
+        """RDS or IAM may leave out fields that only EC2 uses."""
+        p=self.cfg["targets"][-1]["policy"]
+        for k in ("app","environment","site"):
+            p.pop(k)
+        self.save()
+        rows={t["id"]:t for t in self.client.get("/api/v2/targets").json()["targets"]}
+        self.assertEqual((rows["hk-demo"]["site"],rows["hk-test"]["site"]),("",self.p["site"]))
+        del self.demo.cloud_id
+        self.assertRaisesRegex(policy.Denied,"cloud_id",products.get,"demo")
+
+    def test_pending_shows_every_user(self):
+        rid=self.post("1",target="hk-test",params=self.d).json()["id"]
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            admin.pending(common.STATE/"jobs.sqlite")
+        self.assertIn(rid+" hk-test pending",log.getvalue())
 
     def test_old_deliveries_are_indexed_once(self):
         rid=self.post("1",target="hk-test",params=self.d).json()["id"]
@@ -286,7 +328,7 @@ class Generic(test_flow.Flow):
     def test_stale_change_and_other_applicant(self):
         rid=self.post("1",target="hk-demo",params={"size":1}).json()["id"]
         self.finish(rid)
-        resize=dict(target="hk-demo",action="demo.resize.v1",resource=rid,params={"size":2})
+        resize=self.seen(dict(target="hk-demo",action="demo.resize.v1",resource=rid,params={"size":2}))
         def finished_meanwhile(*_):
             with common.db() as c:
                 c.execute("UPDATE resources SET last_request=?",("f"*32,))
@@ -311,14 +353,18 @@ class Generic(test_flow.Flow):
         out=[]
         def submit(key):
             try:
-                out.append(api.save_request(dict(target="hk-demo",action="demo.resize.v1",resource=rid,params={"size":2}),key*32,"ops.hk",None,"ops.hk"))
+                out.append(api.save_request(dict(target="hk-demo",action="demo.resize.v1",resource=rid,resource_version=rid,params={"size":2}),key*32,"ops.hk",None,"ops.hk"))
             except policy.Denied:
                 out.append(None)
+            except Exception as e:
+                out.append(e)
         with patch.object(api,"get_options",options):
             ts=[threading.Thread(target=submit,args=(k,)) for k in "23"]
             [t.start() for t in ts]
             [t.join() for t in ts]
-        self.assertEqual(sum(x is not None for x in out),1)
+        self.assertEqual(len(out),2)
+        self.assertEqual(out.count(None),1,out)
+        self.assertTrue(any(isinstance(x,dict) for x in out),out)
 
     def delivered(self,runs,ago=0):
         """One delivered request. runs maps execution id -> (status, last stage, stage status)."""
@@ -398,6 +444,9 @@ class Generic(test_flow.Flow):
         self.ec2.put_object.side_effect=lost
         with patch.object(upload,"session",return_value=self.aws),patch.object(upload,"merged"):
             self.assertRaises(TimeoutError,upload.deliver,data)
+            # An older service must not find a delivery without a version after a rollback.
+            with upload.db() as c:
+                self.assertEqual(c.execute("SELECT count(*) FROM deliveries").fetchone()[0],0)
             tag='"'+hashlib.md5(sent[0]).hexdigest()+'"'
             self.ec2.get_paginator.return_value.paginate.return_value=[{"Versions":[
                 dict(Key="ec2/source.zip",ETag='"x"',VersionId="v9"),dict(Key="ec2/source.zip",ETag=tag,VersionId="v8")]}]
@@ -527,11 +576,11 @@ class Onboard(unittest.TestCase):
         self.assertRaises(policy.Denied,onboard.deploy,cfn,"s",tpl,{},self.cloud.stack(),lambda _:"")
         self.cloud.changes[0]["ResourceChange"]["Replacement"]="True"
         self.assertRaises(policy.Denied,onboard.deploy,cfn,"s",tpl,{},self.cloud.stack(),lambda _:self.fail("no prompt"))
-        for kw in (dict(Replacement="Conditional"),dict(Replacement="False",Action="Dynamic"),dict(Action="Remove")):
+        for kw in (dict(Replacement=None),dict(Replacement="Conditional"),dict(Replacement="False",Action="Dynamic"),dict(Action="Remove")):
             self.cloud.changes[0]["ResourceChange"].update(kw)
             self.assertRaises(policy.Denied,onboard.deploy,cfn,"s",tpl,{},self.cloud.stack(),lambda _:self.fail("no prompt"))
         cfn.execute_change_set.assert_not_called()
-        self.assertEqual(cfn.delete_change_set.call_count,5)
+        self.assertEqual(cfn.delete_change_set.call_count,6)
 
     def test_idle_is_checked_again_after_confirmation(self):
         cfn=self.cloud("cloudformation")
@@ -562,6 +611,50 @@ class Onboard(unittest.TestCase):
         with self.assertRaisesRegex(policy.Denied,"仍在部署"):
             onboard.deploy(cfn,"s",stack.build({"policy":self.p}),{},self.cloud.stack(),lambda _:"DEPLOY")
 
+    def test_waits_that_end_late(self):
+        cfn=self.cloud("cloudformation")
+        tpl=stack.build({"policy":self.p})
+        cfn.get_waiter.return_value.wait.side_effect=[None,WaiterError("x","y",{})]
+        self.assertTrue(onboard.deploy(cfn,"s",tpl,{},self.cloud.stack(),lambda _:"DEPLOY"))
+        cfn.get_waiter.return_value.wait.side_effect=WaiterError("x","y",{})
+        cfn.describe_change_set.return_value={"Status":"CREATE_IN_PROGRESS"}
+        self.assertRaisesRegex(policy.Denied,"仍在生成",onboard.deploy,cfn,"s",tpl,{},self.cloud.stack())
+        cfn.delete_change_set.assert_not_called()
+
+    def test_risky_updates_turn_creation_off(self):
+        off=dict(ParameterKey="EnableApply",ParameterValue="false")
+        self.cloud.mode="QUEUED"
+        # The mocked pipeline stays QUEUED, so the check after the update fails.
+        self.assertRaises(policy.Denied,self.run_main)
+        self.assertIn(off,self.cloud.sent["Parameters"])
+        self.cloud.mode="PARALLEL"
+        self.cloud.sent=None
+        for extra in (("--scope","account"),("--reselect",)):
+            self.assertRaisesRegex(policy.Denied,"分两次",self.run_main,"--apply","on",*extra)
+        self.assertIsNone(self.cloud.sent)
+        with patch.object(onboard,"choose_policy",return_value=dict(self.p,revision=2)):
+            self.assertRaises(policy.Denied,self.run_main,"--reselect")
+        self.assertIn(off,self.cloud.sent["Parameters"])
+        self.run_main()
+        self.assertNotIn(off,self.cloud.sent["Parameters"])
+        self.run_main("--check")
+        self.assertIn("--region ap-east-1 --stack gitprobe-ec2-hk",self.log.getvalue())
+
+    def test_rule_order_does_not_matter(self):
+        a=dict(FromPort=22,IpRanges=[dict(CidrIp="10.0.0.0/8"),dict(CidrIp="10.1.0.0/16")])
+        b=dict(FromPort=443,IpRanges=[])
+        turned=[b,dict(a,IpRanges=a["IpRanges"][::-1])]
+        same=lambda x,y:policy.digest(policy.unordered(x))==policy.digest(policy.unordered(y))
+        self.assertTrue(same([a,b],turned))
+        self.assertFalse(same([a,b],[a,dict(b,FromPort=80)]))
+        ec2=aws()
+        group=ec2.describe_security_groups.return_value["SecurityGroups"][0]
+        seen=[]
+        for rules in ([a,b],turned):
+            group["IpPermissions"]=rules
+            seen.append(policy.inventory(ec2,self.p)["snapshot"])
+        self.assertEqual(*seen)
+
     def test_no_change(self):
         cfn=self.cloud("cloudformation")
         cfn.get_waiter.return_value.wait.side_effect=WaiterError("x","y",{})
@@ -585,6 +678,7 @@ class Onboard(unittest.TestCase):
         extra=lambda d:d["pipeline"]["stages"][2]["actions"].append(d["pipeline"]["stages"][1]["actions"][0])
         cases=[
             ("codepipeline","get_pipeline",extra),
+            ("codepipeline","get_pipeline",put(("pipeline","stages",2,"beforeEntry"),{"conditions":[{"result":"SKIP"}]})),
             ("codepipeline","get_pipeline",put(("pipeline","stages",2,"actions",0,"timeoutInMinutes"),10080)),
             ("codepipeline","get_pipeline",put(("pipeline","stages",3,"actions",0,"configuration","EnvironmentVariables"),"[]")),
             ("codepipeline","get_pipeline",put(("pipeline","stages",0,"actions",0,"configuration","S3Bucket"),"other")),
@@ -690,6 +784,34 @@ class Onboard(unittest.TestCase):
         self.assertNotIn("AWS::IAM::User",text)
 
 
+class Published(unittest.TestCase):
+    def test_files_on_the_hk_server(self):
+        """Hashes read on the ECS host on 2026-12-29."""
+        host={"admin.py":"2beb0098897dcf7d6c907c3afec885b5e35b2e91af859f7064a7891fe66f011f",
+            "api.py":"746fc3acc8df32cb95c4ee03def96fc80b2b608bbe7f3204bbd15d3ba2aa4389",
+            "appsmith.py":"c3e94b4b4465bd91fe58ccc0394720016cbac538ab7f24599099ae03e548d15a",
+            "common.py":"be12914704374129b578df3942377fa1cfc55712cfafda5ad3b68831ef49dc7b",
+            "git_endpoint.py":"0b8ef0f0f12a94a51affd2951d6cf21f82b56e486248f6ac5bb2a4e4e501ce89",
+            "live_options.py":"197fb861c96753db93518b4349e9547c23f541b1f27d6d374b91fe21a96e960b",
+            "policy.py":"da84cca223adbcfe582daace13251c4f3bf65a9d1319601d074da702bafb265f",
+            "preflight.py":"724ecb2103b564342c23fa451f04a6b4ab4d4c4f22bc4ac47088acf62c0a8bfa",
+            "runner.py":"4252fb1523116e2900d168b9edbf0ceb9b7498f1429a703693fbfada1fe5885d",
+            "stack.py":"63c09f3fafc2f0d4cdc0be6447751a225442b1d95f74aa01360a943ee4bbda4f",
+            "upload.py":"be7c6112c6cfd38768558c15f22e6ee00f39c5caf82a8824e8ef68fd6de73fb4",
+            "form.html":"9cd5d05a61a2ddbc0d74f01967c74f94a01610a5d31f3b27a5e0581c5bf95f49",
+            "main.tf":"bcb46ab6d61c94fb7219525a567fca389edc628df232377744293caadba4478f",
+            "requirements.txt":ub.BASE["requirements.txt"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            app=Path(tmp)
+            for n in host:
+                (app/n).write_bytes(n.encode())
+            with patch.object(ub.up,"BACKUPS",app/"none"), \
+                    patch.object(ub,"hashes",lambda files:{n:host[n] for n in files}):
+                self.assertEqual(set(ub.plan(app)[0]),set(host))
+                host["api.py"]="0"*64
+                self.assertRaises(ValueError,ub.plan,app)
+
+
 class Upgrade(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
@@ -714,6 +836,7 @@ class Upgrade(unittest.TestCase):
             self.enterContext(patch.object(ub,k,v))
         self.enterContext(patch.object(ub.up,"BACKUPS",root/"backups"))
         self.restart=self.enterContext(patch.object(ub,"restart"))
+        self.services=self.enterContext(patch.object(ub,"services"))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
     def folder(self):
@@ -735,7 +858,8 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(ub.installed(self.app),new)
         with contextlib.redirect_stdout(io.StringIO()) as log:
             ub.rollback(self.app,self.folder().name,lambda _:"RESTORE")
-        self.assertIn("a@x.org hk",log.getvalue())
+        self.assertIn("a@x.org ops.a hk",log.getvalue())
+        self.services.assert_called_once_with("stop")
         self.assertEqual(ub.installed(self.app),self.old)
         self.assertEqual((self.cfg.read_bytes(),(self.cfg.parent/"query.config").read_bytes()),(before,b"q1"))
         self.assertFalse((self.app/"products").exists())
@@ -760,6 +884,58 @@ class Upgrade(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.execute("INSERT INTO jobs VALUES ('r1','ops.a',?,'approval')",(json.dumps(dict(target="jp")),))
         self.assertRaisesRegex(ValueError,"r1",ub.rollback,self.app,self.folder().name,lambda _:self.fail("no prompt"))
+
+    def test_request_during_confirmation(self):
+        ub.install(self.app,*ub.plan(self.app))
+        new=ub.installed(self.app)
+        after=copy.deepcopy(self.catalog)
+        after["targets"].append(dict(enabled=True,policy=dict(id="jp")))
+        self.cfg.write_text(json.dumps(after))
+        def ask(_):
+            with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+                c.execute("INSERT INTO jobs VALUES ('r1','ops.a',?,'pending')",(json.dumps(dict(target="jp",user="ops.a")),))
+            return "RESTORE"
+        self.assertRaisesRegex(ValueError,"r1",ub.rollback,self.app,self.folder().name,ask)
+        self.assertEqual([c.args[0] for c in self.services.call_args_list],["stop","start"])
+        self.assertEqual((ub.installed(self.app),json.loads(self.cfg.read_text())),(new,after))
+
+    def test_failed_config_restore_can_be_repeated(self):
+        before=self.cfg.read_bytes()
+        ub.install(self.app,*ub.plan(self.app))
+        name=self.folder().name
+        q=self.cfg.parent/"query.config"
+        q.write_bytes(b"q2")
+        self.cfg.write_text(json.dumps(dict(self.catalog,extra=1)))
+        real=ub.up.put
+        def broken(path,data):
+            if path==q:
+                raise OSError("disk full")
+            real(path,data)
+        with patch.object(ub.up,"put",broken):
+            self.assertRaises(OSError,ub.rollback,self.app,name,lambda _:"RESTORE")
+        self.assertNotEqual(self.cfg.read_bytes(),before)
+        ub.rollback(self.app,name,lambda _:"RESTORE")
+        self.assertEqual((self.cfg.read_bytes(),q.read_bytes()),(before,b"q1"))
+        self.assertEqual((self.folder()/"after"/"query.config").read_bytes(),b"q2")
+
+    def test_regained_access(self):
+        off,other=copy.deepcopy(self.catalog),copy.deepcopy(self.catalog)
+        off["targets"][0]["enabled"]=False
+        other["appsmith_session"]["users"]["a@x.org"]="ops.b"
+        for now in (off,other):
+            self.assertEqual(ub.regained(self.catalog,now),["a@x.org ops.a hk"])
+        self.assertEqual(ub.regained(self.catalog,self.catalog),[])
+
+    def test_leftover_file_does_not_stop_recovery(self):
+        ub.install(self.app,*ub.plan(self.app))
+        (self.app/"products"/"tmpabc").write_bytes(b"x")
+        ub.rollback(self.app,self.folder().name)
+        self.assertEqual((self.folder()/"state").read_text(),"restored")
+
+    def test_failed_write_leaves_no_file(self):
+        with patch.object(ops.os,"fsync",side_effect=OSError("disk full")):
+            self.assertRaises(OSError,ops.replace,self.app/"new.py",b"x")
+        self.assertEqual({f.name for f in self.app.iterdir()},set(self.old))
 
     def test_damaged_backup_changes_nothing(self):
         ub.install(self.app,*ub.plan(self.app))
@@ -791,7 +967,9 @@ class Upgrade(unittest.TestCase):
             ub.install(self.app,*ub.plan(self.app))
             self.assertTrue((self.app/"products/rds.py").is_file())
             ub.rollback(self.app,self.folder().name)
-        self.assertEqual(ub.installed(self.app),first)
+            self.assertEqual(ub.installed(self.app),first)
+            # The version after a rollback is known, so the next upgrade can start from it.
+            self.assertEqual(ub.plan(self.app)[0],first)
 
     def test_fresh_install_is_recorded(self):
         for n in (*ub.BASE,*ub.ADDED):

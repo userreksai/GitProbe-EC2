@@ -158,7 +158,10 @@ def deploy(cfn,name,template,params,current,confirm=input,guard=lambda:None):
     try:
         cfn.get_waiter("change_set_create_complete").wait(**ref,WaiterConfig=dict(Delay=3,MaxAttempts=60))
     except WaiterError:
-        why=cfn.describe_change_set(**ref).get("StatusReason","")
+        d=cfn.describe_change_set(**ref)
+        why=d.get("StatusReason","")
+        if d.get("Status") in ("CREATE_PENDING","CREATE_IN_PROGRESS"):
+            raise Denied("变更集仍在生成，未修改 AWS。请稍后重新执行同一条命令") from None
         cfn.delete_change_set(**ref)
         if "didn't contain changes" in why or "No updates are to be performed" in why:
             print("模板没有变化，直接检查")
@@ -177,7 +180,8 @@ def deploy(cfn,name,template,params,current,confirm=input,guard=lambda:None):
         print(" ",r["Action"],r["LogicalResourceId"],r["ResourceType"],"替换="+r["Replacement"] if r.get("Replacement") else "")
     risky=[]
     for r in rows:
-        if r["Action"] not in ("Add","Modify") or r.get("Replacement","False")!="False":
+        # A modification without a clear answer on replacement counts as a risk.
+        if r["Action"]!="Add" and (r["Action"]!="Modify" or r.get("Replacement")!="False"):
             risky.append(r["LogicalResourceId"])
             why=[d.get("Target",{}).get("Name") or d.get("Target",{}).get("Attribute","") for d in r.get("Details",[])
                  if d.get("Target",{}).get("RequiresRecreation","Never")!="Never"]
@@ -200,7 +204,9 @@ def deploy(cfn,name,template,params,current,confirm=input,guard=lambda:None):
     except WaiterError:
         status=cfn.describe_stacks(StackName=name)["Stacks"][0]["StackStatus"]
         if status in ("CREATE_IN_PROGRESS","UPDATE_IN_PROGRESS","UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"):
-            raise Denied("等待超时，堆栈仍在部署 "+status+"，并未失败。完成后执行 python3 onboard.py --check") from None
+            raise Denied("等待超时，堆栈仍在部署 "+status+"，并未失败。完成后用相同的区域和堆栈名执行 onboard.py --check") from None
+        if status==kind+"_COMPLETE":
+            return True
         for e in cfn.describe_stack_events(StackName=name)["StackEvents"][:40]:
             if e["ResourceStatus"].endswith("FAILED"):
                 print("FAIL",e["LogicalResourceId"],e.get("ResourceStatusReason",""))
@@ -232,6 +238,8 @@ def check_stages(pipe,out):
     require([x["name"] for x in pipe["stages"]]==[w[0] for w in want],"阶段不符")
     acts=[]
     for x,(name,category,provider) in zip(pipe["stages"],want):
+        # Conditions can skip a stage, the approval included.
+        require(not {"beforeEntry","onSuccess","onFailure"}&set(x),name+" 阶段设置了进入或结果条件，可能跳过审批")
         require(len(x["actions"])==1,name+" 阶段的动作数量不符")
         a=x["actions"][0]
         require((a["actionTypeId"]["category"],a["actionTypeId"]["owner"],a["actionTypeId"]["provider"])==(category,"AWS",provider),name+" 动作不符")
@@ -352,6 +360,7 @@ def main():
     region=ses.region_name
     require(region,"请用 --region 指定区域")
     require(args.stack is None or matches("[a-zA-Z][a-zA-Z0-9-]{0,127}",args.stack),"堆栈名称无效")
+    require(args.apply!="on" or not (args.reselect or args.scope),"更改可选资源和开启实际创建需要分两次执行，请先不带 --apply on")
     account=ses.client("sts").get_caller_identity()["Account"]
     print("AWS 账号",account,"区域",region)
     cfn=ses.client("cloudformation")
@@ -364,13 +373,18 @@ def main():
         p=saved_policy(cfn,current)
         require(p["account"]==account and p["region"]==region,"堆栈策略不属于当前账号或区域")
         if not args.check:
-            idle(ses.client("codepipeline"),outputs(current)["Pipeline"])
+            cp,pipe,old=ses.client("codepipeline"),outputs(current)["Pipeline"],p
+            idle(cp,pipe)
             if args.apply=="on":
                 print("\n开启前检查")
                 bad=verify(ses.client,current,p)
                 require(not bad,"检查未通过，未开启实际创建。请先不带 --apply 执行一次更新 "+"、".join(bad))
             if args.reselect or (args.scope and args.scope!=("account" if "scope" in p else "list")):
                 p=choose_policy(ses.client("ec2"),account,region,args,p)
+            parallel=cp.get_pipeline(name=pipe)["pipeline"].get("executionMode")=="PARALLEL"
+            if parameters(current)["EnableApply"]=="true" and args.apply is None and (p!=old or not parallel):
+                params["EnableApply"]="false"
+                print("流水线执行方式或可选资源有变化，本次更新会先关闭实际创建。验证后再用 --apply on 开启")
     else:
         require(not args.check,"当前账号没有 GitProbe 堆栈")
         name=args.stack or DEFAULT
@@ -387,18 +401,19 @@ def main():
     print("\n部署检查")
     out,par=outputs(current),parameters(current)
     failed=verify(ses.client,current,p)
+    again="python3 onboard.py --region "+region+" --stack "+name
     if not failed:
         site=site_line(ses.client("rolesanywhere"),dict(par,Query=out["QueryAnchorId"],Upload=out["UploadAnchorId"]))
         print("\n其他账号使用的统一命令（只含公钥证书，不含密钥）")
         print("python3 onboard.py --site '"+site+"'")
     elif par["EnableApply"]=="true":
-        print("\n注意 此账号当前已开启实际创建。处理完成前如需停止，执行 python3 onboard.py --apply off")
+        print("\n注意 此账号当前已开启实际创建。处理完成前如需停止，执行 "+again+" --apply off")
     require(not failed,"有检查未通过，暂不要接入 ECS "+"、".join(failed))
     if not args.check and fresh:
         print("\n新存储桶的版本控制和事件通知需要时间生效，请至少等待 15 分钟再提交第一单")
-    if not args.check:
-        print("\n在 ECS 的 /opt/GitProbe-EC2 目录执行，登记此账号")
-        print("sudo python3 -B admin.py add '"+pack(dict(product="ec2",policy=p,outputs=out))+"'")
+    print("\n此账号后续操作使用  "+again+"  再加 --check、--apply on 等选项")
+    print("\n在 ECS 的 /opt/GitProbe-EC2 目录执行，登记此账号")
+    print("sudo python3 -B admin.py add '"+pack(dict(product="ec2",policy=p,outputs=out))+"'")
 
 
 if __name__=="__main__":

@@ -81,12 +81,12 @@ sudo python3 -B prepare_catalog.py --repo OWNER/REPO --bot git-ec2-bot --user op
 
 ### 正式页面显示账号内全部可用选项
 
-先按 BACKEND.md 升级两个后端服务。下面的工具只适用于香港，其他账号使用 `onboard.py --scope account`。
+先按 BACKEND.md 升级两个后端服务。已按 BACKEND.md 更新过堆栈的账号，直接使用 `onboard.py --scope account`，不需要下面的步骤。下面的工具只适用于尚未更新的香港账号。
 
 一次性升级后，正式页面每次加载都直接读取当前账号香港区域的资源，以后新增的密钥对、子网、安全组等无需再改服务器配置。
 
 1. 先让所有申请到达最终状态，期间不提交新申请。在 ECS 运行 `sudo python3 -B enable_account_options.py --prepare`。它用只读身份实测查询并生成模板，不修改页面或 AWS。
-2. AWS 管理员用打印路径中的 stack.json 更新原堆栈（替换现有模板），参数保持原值。变更集只应修改 Plan、Apply 构建项目和 ApplyRole，不应出现删除或替换。
+2. AWS 管理员用打印路径中的 stack.json 更新原堆栈（替换现有模板），参数保持原值。变更集不应出现删除或替换。香港堆栈尚未改为并行模式时，还会修改 Pipeline、上传角色等资源，此时请改按 BACKEND.md 第 2 节操作。
 3. 达到 UPDATE_COMPLETE 后运行 `sudo python3 -B enable_account_options.py --install`，输入堆栈输出中的 PolicyHash。工具备份后更新配置，重启 9182 和 9183。
 
 镜像范围为 Ubuntu 22.04 / 24.04、Amazon Linux 2023 每种架构最近 5 个版本及账号自有私有镜像。规格为区域内支持 x86_64 或 arm64 的全部类型。没有合规子网或安全组的 VPC 显示为不可选并注明原因。自动分配公网地址的子网和对全网开放入站的安全组仍被排除。
