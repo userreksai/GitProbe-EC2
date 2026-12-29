@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -24,11 +25,12 @@ LABEL = "org.gitprobe.entry"
 BACKUP = Path("/var/backups/gitprobe-entry-8890")
 ACTIVE = BACKUP/"active"
 PORT, INNER = 8890, 18890
+# A cold Appsmith start on this host takes about five minutes.
 STARTUP_TIMEOUT = 900
 
 
-def run(*cmd, timeout=60, stdin=None):
-    result = subprocess.run(cmd, input=stdin, text=True, timeout=timeout,
+def run(*cmd, timeout=60, stdin=None, detach=False):
+    result = subprocess.run(cmd, input=stdin, text=True, timeout=timeout, start_new_session=detach,
                             stdout=subprocess.PIPE, check=True)
     return result.stdout.strip()
 
@@ -290,7 +292,8 @@ def prepare(directory,old,new,origin,image):
 
 def recreate():
     print("正在更新 Appsmith 容器，容器启动后还需等待内部服务就绪。",flush=True)
-    run(*DOCKER,"up","-d","--no-deps","--pull","never","appsmith",timeout=300)
+    # Detached from the terminal so Ctrl+C cannot stop Compose halfway through a recreate.
+    run(*DOCKER,"up","-d","--no-deps","--pull","never","appsmith",timeout=600,detach=True)
 
 
 def backup_files(directory):
@@ -353,10 +356,11 @@ def switch(directory,old,new,origin,image):
         up.install(paths(),{k:v for k,v in new.items() if k!="compose.yaml"})
         check_routes(PORT,origin,True)
     except (Exception,KeyboardInterrupt) as exc:
-        reason="收到中断信号" if isinstance(exc,KeyboardInterrupt) else str(exc)
-        print("切换未通过，开始恢复原服务。原因",reason,flush=True)
+        reason="收到中断信号" if isinstance(exc,KeyboardInterrupt) else str(exc) or type(exc).__name__
+        print("切换未通过，开始恢复原服务，期间忽略 Ctrl+C。原因",reason,flush=True)
         try:
-            restore(directory)
+            with ops.shield():
+                restore(directory)
         except (Exception,KeyboardInterrupt):
             print("回滚未确认，保留备份",directory,"。先运行 --status，原服务恢复后可用 --finish-rollback 核验。",flush=True)
             raise
@@ -369,7 +373,6 @@ def switch(directory,old,new,origin,image):
 
 def main():
     import fcntl
-    import signal
     parser=argparse.ArgumentParser(description=__doc__)
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check",action="store_true")
@@ -401,7 +404,8 @@ def main():
             directory=BACKUP/marker
             require(not directory.is_symlink(),"备份目录异常")
             if args.rollback:
-                restore(directory)
+                with ops.shield():
+                    restore(directory)
                 return
             if args.finish_rollback:
                 finish_rollback(directory)

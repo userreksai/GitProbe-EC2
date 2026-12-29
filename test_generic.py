@@ -641,7 +641,7 @@ class Onboard(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             case.setUp()
         ec2=case.ec2
-        args=types.SimpleNamespace(id="jp-prod",env="prod",users="ops.jp,ops.two")
+        args=types.SimpleNamespace(id="jp-prod",env="prod",users="ops.jp,ops.two",scope=None)
         with patch("builtins.input",side_effect=["1","1","1","1","/t3.","1","1"]):
             p=onboard.choose_policy(ec2,hk06.ACCOUNT,"ap-northeast-1",args)
         self.assertEqual((p["id"],p["site"],p["environment"],p["users"],p["revision"]),("jp-prod","jp","prod",["ops.jp","ops.two"],1))
@@ -650,6 +650,21 @@ class Onboard(unittest.TestCase):
         onboard.deploy(cfn,"gitprobe-ec2",stack.build({"policy":p}),onboard.site_params(site),None,lambda _:"DEPLOY")
         self.assertEqual(self.cloud.sent["ChangeSetType"],"CREATE")
         self.assertEqual({x["ParameterKey"] for x in self.cloud.sent["Parameters"]},{"QueryCaPem","UploadCaPem","QueryCN","UploadCN"})
+
+    def test_account_scope(self):
+        from test_account import account_aws
+        args=types.SimpleNamespace(id="jp-prod",env="prod",users="ops.jp",scope="account")
+        p=onboard.choose_policy(account_aws(),self.p["account"],"ap-east-1",args)
+        self.assertEqual((p["scope"],p["images"],p["types"],p["users"]),("account",{},[],["ops.jp"]))
+        self.assertLess(len(policy.encode(stack.build({"policy":p}))),51200)
+        # Reselecting keeps the scope and raises the revision.
+        again=onboard.choose_policy(account_aws(),p["account"],p["region"],types.SimpleNamespace(scope=None),p)
+        self.assertEqual((again["scope"],again["revision"]),("account",2))
+        # A deployed account-wide stack passes the same checks and registers on the ECS.
+        cloud=Cloud(p,self.params,stack.build({"policy":p}))
+        with patch(__name__+".aws",account_aws):
+            self.assertEqual(onboard.verify(cloud,cloud.stack(),p),[])
+        self.assertEqual(onboard.saved_policy(cloud("cloudformation"),cloud.stack()),p)
 
     def test_site_rejects_keys(self):
         good=dict(QueryCaPem=PEM,UploadCaPem=PEM,QueryCN="a",UploadCN="b")
@@ -693,7 +708,9 @@ class Upgrade(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(db)) as c, c:
             c.execute("CREATE TABLE jobs(id,owner,ticket,stage)")
         self.db=db
-        for k,v in [("BASE",ub.hashes(self.old)),("CFG",self.cfg),("STATES",[db])]:
+        newer={k:("newer "+k).encode() for k in ub.NEWER}
+        self.newer=newer
+        for k,v in [("BASE",ub.hashes(self.old)),("NEWER",ub.hashes(newer)),("CFG",self.cfg),("STATES",[db])]:
             self.enterContext(patch.object(ub,k,v))
         self.enterContext(patch.object(ub.up,"BACKUPS",root/"backups"))
         self.restart=self.enterContext(patch.object(ub,"restart"))
@@ -723,6 +740,17 @@ class Upgrade(unittest.TestCase):
         self.assertEqual((self.cfg.read_bytes(),(self.cfg.parent/"query.config").read_bytes()),(before,b"q1"))
         self.assertFalse((self.app/"products").exists())
         self.assertEqual(ub.plan(self.app)[0],self.old)
+
+    def test_every_published_mixture_is_accepted(self):
+        for names in (("policy.py","live_options.py","form.html"),tuple(ub.NEWER)):
+            for k in names:
+                (self.app/k).write_bytes(self.newer[k])
+            old,_=ub.plan(self.app)
+            ub.install(self.app,*ub.plan(self.app))
+            ub.rollback(self.app,self.folder().name)
+            self.assertEqual(ub.installed(self.app),old)
+        (self.app/"live_options.py").write_bytes(b"edited")
+        self.assertRaises(ValueError,ub.plan,self.app)
 
     def test_rollback_waits_for_new_requests(self):
         ub.install(self.app,*ub.plan(self.app))

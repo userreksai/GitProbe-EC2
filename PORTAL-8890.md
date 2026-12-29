@@ -95,6 +95,8 @@ sudo python3 -B switch_portal.py --status
 cd /opt/GitProbe-EC2 && sudo python3 -B switch_portal.py --rollback
 ```
 
+若 --switch 提示“已有切换记录”，或 --status 提示原配置已恢复，说明上次自动恢复未等到 Appsmith 就绪。运行上面的回滚命令收尾后，可直接重新 --switch。
+
 脚本核对备份和前置容器归属，只移除本次创建的转发容器，恢复原端口、原来三个应用文件和原 9182 服务，重建原 Appsmith 容器并检查 8890。若文件已有其他变更，先核对备份目录差异，脚本会拒绝覆盖。Appsmith 编辑器中恢复原 URL、srcDoc、事件与查询设置，若发布过则重新 Deploy。不会撤回之前已提交的 Git、AWS 操作或恢复用户编辑的业务数据。
 
 ## 6. 后续多人授权

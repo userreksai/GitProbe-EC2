@@ -30,6 +30,9 @@ aside button{width:100%;margin:18px 0 8px;padding:12px}aside small{display:block
 li b{border:1px solid #c9d3df;border-radius:50%;display:grid;place-items:center;width:21px;height:21px;font-size:11px}li:first-child b{background:#006c66;color:white;border-color:#006c66}
 .line{justify-content:space-between;flex-wrap:wrap}.link{background:none;padding:0;border:0;color:#006c66;font-size:13px}
 #login{max-width:450px;margin:8vh auto}#login p{margin-bottom:20px}#login button{width:100%;margin-top:16px}
+#optionsInfo,#receipt{border:1px solid #c4e5e2;background:#effaf8;color:#145b56;padding:13px 16px;border-radius:10px;margin:0 0 18px;overflow-wrap:anywhere}
+#optionsInfo b{margin-right:16px}#optionsInfo span{display:inline-block;margin-right:16px}
+#items section[data-recent]{border-color:#6abcb4}#items code{overflow-wrap:anywhere}
 [hidden]{display:none!important}dialog{width:min(92vw,490px);padding:26px;color:inherit;max-height:90vh}dialog::backdrop{background:#10233e72}
 dialog .line{justify-content:flex-end;margin-top:22px}.alert{background:#fff1e9;border:1px solid #ffc8ad;border-radius:8px;color:#9f3a18;margin:16px 0;padding:12px;overflow-wrap:anywhere}
 a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .tag{margin-left:10px}details{margin-top:12px}summary{cursor:pointer;color:var(--teal)}details dl{margin:16px 0;max-width:560px}#busy{padding:30px;text-align:center}
@@ -43,7 +46,7 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div class="right"><span id="badge" class="tag">香港 · 只读取数</span><button id="exit" class="link" hidden>退出</button></div></div></nav>
 <main>
 <div id="notice" role="alert" class="alert" hidden></div>
-<section id="login" hidden><h2>登录资源申请服务</h2><p>使用管理员签发的个人申请凭证。凭证只保留在当前页面内存中。</p>
+<section id="login" hidden><h2>登录资源申请服务</h2><p>输入管理员签发的个人申请凭证，在本页申请 EC2 和查看进度。凭证只保留在当前页面内存中。</p>
 <form id="auth"><label>个人申请凭证<input id="token" type="password" required autocomplete="off" placeholder="请勿输入 AWS 密钥或 Gitea 令牌"></label>
 <button class="primary">进入申请页</button></form></section>
 <div id="entry" hidden>
@@ -52,6 +55,7 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div class="line"><button id="vcheck" class="primary" type="button">1　验证现有 VPC</button><span id="vstatus">等待 GetPilotVpcs</span></div>
 <div class="line" style="margin-top:12px"><button id="reload" type="button" disabled>2　读取 EC2 选项</button><span id="estatus">请先验证 VPC</span></div>
 </section>
+<div id="optionsInfo" hidden role="status"></div>
 <div class="layout">
 <form id="request">
 <section><h2><span>01</span>申请信息</h2>
@@ -64,7 +68,7 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div id="fields" hidden style="margin-top:16px">
 <section><h2><span>02</span>镜像与规格</h2>
 <div class="grid"><label>操作系统与镜像<select id="image" required></select><small id="ami"></small></label>
-<label>实例类型<select id="type" required></select><small id="spec"></small></label>
+<div><label>实例类型<select id="type" required></select><small id="spec"></small></label><input id="typeFilter" type="search" aria-label="筛选实例类型" placeholder="筛选规格，例如 t3." style="margin-top:6px" hidden></div>
 <label class="full">登录密钥对（取数时可不选）<select id="key"></select><small id="finger"></small></label></div></section>
 <section><h2><span>03</span>网络与安全</h2>
 <div class="grid"><label>虚拟私有云 VPC<select id="vpc" required></select><small id="vpcid"></small></label>
@@ -77,9 +81,9 @@ a{color:#006c66}article{overflow-wrap:anywhere}article p{margin:6px 0}article .t
 <div class="note">仅分配私有 IPv4 地址，强制使用 IMDSv2。实例和加密系统盘按实际使用计费。</div>
 <button id="review" class="primary" form="request" disabled>核对申请　→</button>
 <small id="hint">提交后进入审批流程</small>
-<div class="flow"><strong>审批与交付</strong><ol><li><b>1</b>填写申请并校验资源</li><li><b>2</b>Gitea 合并审核</li><li><b>3</b>生成 Terraform 计划</li><li><b>4</b>AWS 人工审批</li><li><b>5</b>执行计划并回填结果</li></ol></div>
+<div class="flow"><strong>审批与交付</strong><ol><li><b>1</b>填写申请并校验资源</li><li><b>2</b><span id="mergeStep">Gitea 合并审核</span></li><li><b>3</b>生成 Terraform 计划</li><li><b>4</b>AWS 人工审批</li><li><b>5</b>执行计划并回填结果</li></ol></div>
 </aside></div></div>
-<div id="history" hidden><div class="title"><div><h1>我的申请</h1><p id="histHint">仅展示本人有权限查看的最近 100 条申请。</p></div><button id="refresh">↻　刷新状态</button></div><article id="items"></article></div>
+<div id="history" hidden><div class="title"><div><h1>我的申请</h1><p id="histHint">仅展示本人有权限查看的最近 100 条申请。</p></div><button id="refresh">↻　刷新状态</button></div><div id="receipt" role="status" hidden></div><article id="items"></article></div>
 </main>
 <dialog id="dialog"><h2>核对 EC2 申请</h2><div id="details"></div><div id="warning" class="note"></div><div class="alert" id="error" role="alert" hidden></div><div class="line"><button id="cancel">返回修改</button><button class="primary" id="send">确认提交</button></div></dialog>
 <script>

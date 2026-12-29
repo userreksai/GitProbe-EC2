@@ -88,11 +88,11 @@ except Denied as exc:
 """
 
 
-def lookup(target, payload):
+def lookup(target, payload, code=LOOKUP):
     env = dict(LANG="C.UTF-8", HOME="/nonexistent", PATH="/usr/bin:/bin",
                AWS_CONFIG_FILE="/etc/gitprobe-query/config", AWS_SHARED_CREDENTIALS_FILE="/dev/null",
                AWS_EC2_METADATA_DISABLED="true", AWS_STS_REGIONAL_ENDPOINTS="regional")
-    proc = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", LOOKUP],
+    proc = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", code],
                           cwd="/", env=env, user="gitquery", group="gitquery", extra_groups=(),
                           input=json.dumps([target, payload]), text=True, capture_output=True, timeout=120)
     require(proc.returncode == 0 and proc.stdout, "请检查 gitquery 的 04 查询证书和 06 安装目录")

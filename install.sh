@@ -16,7 +16,7 @@ python3 -c 'import sys,venv,ensurepip; assert sys.version_info >= (3,11)'
 install -d -m 0755 "$app"
 install -d -m 0755 "$app/products"
 install -m 0644 products/*.py "$app/products/"
-install -m 0644 ops.py resources.py common.py git_endpoint.py policy.py api.py upload.py form.html admin.py preflight.py stack.py runner.py main.tf requirements.txt appsmith.py "$app/"
+install -m 0644 ops.py resources.py common.py git_endpoint.py policy.py live_options.py api.py upload.py form.html admin.py preflight.py stack.py runner.py main.tf requirements.txt appsmith.py "$app/"
 python3 -m venv "$app/venv"
 "$app/venv/bin/python" -m pip install --disable-pip-version-check -r "$app/requirements.txt"
 "$app/venv/bin/python" -m pip check

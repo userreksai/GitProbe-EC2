@@ -18,7 +18,7 @@ def rows(ec2, action, key, **kwargs):
         yield from page[key]
 
 
-def images(ec2, account):
+def images(ec2, account, single=False):
     # Avoid an unfiltered public-AMI search. Keep the latest releases per architecture.
     choices = {}
     names = [prefix+"*" for _,prefix,_ in AMIS]
@@ -45,6 +45,8 @@ def images(ec2, account):
                 if item["OwnerId"]!=account or item.get("Public"):
                     continue
                 title = name or item["ImageId"]
+            if single and len(item.get("BlockDeviceMappings",[]))!=1:
+                continue
             disks = [b for b in item.get("BlockDeviceMappings",[]) if b.get("Ebs")]
             if len(disks)!=1 or disks[0].get("DeviceName")!=item.get("RootDeviceName"):
                 continue
@@ -103,7 +105,8 @@ def networks(ec2,account,first=None):
         public=any(any(x.get("CidrIp")=="0.0.0.0/0" for x in r.get("IpRanges",[])) or
                    any(x.get("CidrIpv6")=="::/0" for x in r.get("Ipv6Ranges",[]))
                    for r in g.get("IpPermissions",[]))
-        v["groups"].append(dict(id=g["GroupId"],label=g["GroupName"],blocked="存在全网入站规则" if public else ""))
+        v["groups"].append(dict(id=g["GroupId"],label=g["GroupName"],blocked="存在全网入站规则" if public else "",
+                                rules=digest(g.get("IpPermissions",[]))))
     for n in result.values():
         for k in ("subnets","groups"):
             n[k].sort(key=lambda item:(bool(item["blocked"]),item["id"]))
@@ -118,3 +121,19 @@ def read_options(ec2,account,region,pilot):
     opts["snapshot"]=digest(opts)
     return {"target":dict(id="hk-test",app="EC2",environment="只读",site="hk",account=account,region=region),
             "options":opts,"scope":"account-readonly"}
+
+
+def account_options(ec2,p):
+    """All eligible resources for a scope=account policy, checked again by both CodeBuild stages."""
+    nets,skipped=[],[]
+    for n in networks(ec2,p["account"]):
+        subs=[{k:s[k] for k in ("id","label","zone","cidr")} for s in n["subnets"] if not s["blocked"]]
+        groups=[{k:g[k] for k in ("id","label","rules")} for g in n["groups"] if not g["blocked"]]
+        if subs and groups:
+            nets.append(dict(id=n["id"],label=n["label"],subnets=subs,groups=groups))
+        else:
+            skipped.append(dict(id=n["id"],label=n["label"],why="无合规子网" if not subs else "无合规安全组"))
+    keys=sorted((dict(id=k["KeyName"],fingerprint=k.get("KeyFingerprint",""))
+                 for k in rows(ec2,"describe_key_pairs","KeyPairs")),key=lambda k:k["id"])
+    return dict(images=[i for i in images(ec2,p["account"],True) if i["minimum"]<=p["max_disk"]],
+                types=machine_types(ec2),networks=nets,keys=keys,skipped=skipped,scope="account")

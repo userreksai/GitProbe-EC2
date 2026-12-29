@@ -79,6 +79,22 @@ sudo python3 -B prepare_catalog.py --repo OWNER/REPO --bot git-ec2-bot --user op
 
 9184 返回当前候选，部署策略只包含核准的选项。正式服务会实时校验这些选项。后续更新策略需要重新生成模板、审核栈变更并绑定相符的输出。切勿将生成的配置、模板和备份提交至公共仓库。
 
+### 正式页面显示账号内全部可用选项
+
+先按 BACKEND.md 升级两个后端服务。下面的工具只适用于香港，其他账号使用 `onboard.py --scope account`。
+
+一次性升级后，正式页面每次加载都直接读取当前账号香港区域的资源，以后新增的密钥对、子网、安全组等无需再改服务器配置。
+
+1. 先让所有申请到达最终状态，期间不提交新申请。在 ECS 运行 `sudo python3 -B enable_account_options.py --prepare`。它用只读身份实测查询并生成模板，不修改页面或 AWS。
+2. AWS 管理员用打印路径中的 stack.json 更新原堆栈（替换现有模板），参数保持原值。变更集只应修改 Plan、Apply 构建项目和 ApplyRole，不应出现删除或替换。
+3. 达到 UPDATE_COMPLETE 后运行 `sudo python3 -B enable_account_options.py --install`，输入堆栈输出中的 PolicyHash。工具备份后更新配置，重启 9182 和 9183。
+
+镜像范围为 Ubuntu 22.04 / 24.04、Amazon Linux 2023 每种架构最近 5 个版本及账号自有私有镜像。规格为区域内支持 x86_64 或 arm64 的全部类型。没有合规子网或安全组的 VPC 显示为不可选并注明原因。自动分配公网地址的子网和对全网开放入站的安全组仍被排除。
+
+EnableApply=true 时，审批人可以批准任意规格，ApplyRole 对账号内全部子网、安全组和密钥对有启动权限，审批时务必核对规格费用。申请绑定所选资源，其他资源变化不影响等待审批的申请；所选安全组规则变化或镜像不再属于最近版本时，需要重新申请。
+
+回滚时先用原模板恢复堆栈，再运行 `sudo python3 -B enable_account_options.py --rollback`。升级后 switch_portal.py --rollback 会因文件变化拒绝执行，须先回滚本次升级。
+
 ### 同机 Gitea
 
 原主机上执行 `sudo python3 git-read-check.py --preinstall --local --repo OWNER/REPO`。只使用 /etc/gitea-lab/app.ini 的 HTTP_ADDR 和 HTTP_PORT，不使用对外 ROOT_URL。确认目标后输入仓库全名和两个令牌。预检只发 GET，不落盘。把显示的本机根地址填入 catalog.json 的 gitea。仅接受本机网卡绑定的内网 IPv4 或 127.0.0.1 和端口 9173，不走环境代理，不跟随跳转。异机 HTTP 不受支持。

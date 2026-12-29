@@ -48,7 +48,7 @@ def run(mode):
     d=r["params"]
     rid=r["id"]
     statekey="ec2/"+rid+"/terraform.tfstate"
-    trusted=digest({n:hashlib.sha256((HERE/n).read_bytes()).hexdigest() for n in ("runner.py","policy.py","policy.json","main.tf")})
+    trusted=digest({n:hashlib.sha256((HERE/n).read_bytes()).hexdigest() for n in ("runner.py","policy.py","live_options.py","policy.json","main.tf")})
     if not plan:
         meta=json.loads((src/"review.json").read_bytes())
         require(meta["execution"]==execution and meta["module"]==trusted and 0<=time.time()-meta["time"]<=86400)

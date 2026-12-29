@@ -1,6 +1,6 @@
 """Upgrade both installed services (9182, 9183). No AWS or Gitea writes.
 
-The first run accepts b99a629, later runs accept the version that this script installed last.
+The first run accepts b99a629 and de1cb1e, later runs accept the version that this script installed last.
 """
 import argparse
 from contextlib import closing
@@ -40,7 +40,16 @@ BASE = {
     "requirements.txt": "aad3f86af13842e6d65e2472f763fe102d1979028e72ae67a7d173fe12af9a29",
     "appsmith.py": "c3e94b4b4465bd91fe58ccc0394720016cbac538ab7f24599099ae03e548d15a",
 }
-ADDED = ("ops.py", "resources.py", *sorted("products/"+f.name for f in (HERE/"products").glob("*.py")))
+# main at de1cb1e. A server may hold these for some files only: enable_account_options.py
+# replaced policy, live_options, api and form, and left stack and runner as they were.
+NEWER = {
+    "policy.py": "da84cca223adbcfe582daace13251c4f3bf65a9d1319601d074da702bafb265f",
+    "form.html": "9cd5d05a61a2ddbc0d74f01967c74f94a01610a5d31f3b27a5e0581c5bf95f49",
+    "stack.py": "a9f11be1bfce66becb2300e9feb375af2e31a2eaf7ae67912129685139ce8294",
+    "runner.py": "bb44d60fb368b48b063c8e8000d804867a19ec37dca8865215e50e7466c4098f",
+    "live_options.py": "197fb861c96753db93518b4349e9547c23f541b1f27d6d374b91fe21a96e960b",
+}
+ADDED = ("live_options.py", "ops.py", "resources.py", *sorted("products/"+f.name for f in (HERE/"products").glob("*.py")))
 PROFILES = ("query.config", "upload.config")
 CURRENT = "backend-current"  # Name of the backup made by the latest upgrade.
 
@@ -82,15 +91,21 @@ def plan(app):
     if last:
         now = (folder/"state").read_text(encoding="ascii")
         require(now in ("done", "restored"), "上次操作没有完成 "+now+"，请先恢复  sudo python3 -B upgrade_backend.py --rollback "+folder.name)
-    known = last["after"] if last and now == "done" else BASE
+    if last and now == "done":
+        known = {name: {value} for name, value in last["after"].items()}
+    else:
+        known = {name: {value} for name, value in BASE.items()}
+        for name, value in NEWER.items():
+            known.setdefault(name, set()).add(value)
     old = installed(app, known)
     new = {name: (HERE/name).read_bytes() for name in (*BASE, *ADDED)}
     have = hashes(old)
     for name in known:
-        require(name in old, "缺少已安装文件 "+name)
+        # live_options.py was not installed by the older version.
+        require(name in old or (known[name] == {NEWER.get(name)} and name not in BASE), "缺少已安装文件 "+name)
     if old != new:
         for name in old:
-            require(have[name] == known.get(name), name+" 与上次安装的版本不同，停止以保留服务器上的修改")
+            require(have[name] in known.get(name, ()), name+" 与上次安装的版本不同，停止以保留服务器上的修改")
     for name, data in new.items():
         if name.endswith(".py"):
             compile(data, name, "exec")

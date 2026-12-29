@@ -97,6 +97,17 @@ def choose_policy(ec2,account,region,args,base=None):
     else:
         users=base["users"]
         base=dict(base,revision=base["revision"]+1)
+    if (args.scope or ("account" if "scope" in base else "list"))=="account":
+        p=dict(base,account=account,region=region,users=users,scope="account",images={},networks={},types=[],keys=[])
+        check_policy(p)
+        inv=inventory(ec2,p)
+        print("页面将显示账号内全部合规资源  "+"  ".join(k+" "+str(len(inv[n])) for k,n in
+              (("VPC","networks"),("密钥对","keys"),("镜像","images"),("规格","types"))))
+        for n in inv["skipped"]:
+            print("不可选的 VPC",n["id"],n["why"])
+        print("注意 审批人可以批准任意规格，审批时请核对规格和费用")
+        return p
+    base.pop("scope",None)
     opts=live_options.read_options(ec2,account,region,None)["options"]
     p=pc.select_policy(base,dict(account=account,region=region),opts,users[0],lambda ids:owners(ec2,ids))
     p["users"]=users
@@ -305,7 +316,8 @@ def verify(aws,s,p):
         template,out,"arn:aws:codepipeline:"+region+":"+account+":"+out["Pipeline"]))
     def options():
         inv=inventory(aws("ec2"),p)
-        pc.verify(p,inv,inv)
+        if "scope" not in p:
+            pc.verify(p,inv,inv)
         return True
     test("全部可选镜像、规格、密钥对和网络有效",options)
     def trail():
@@ -333,6 +345,7 @@ def main():
     a.add_argument("--users")
     a.add_argument("--check",action="store_true",help="只检查，不修改")
     a.add_argument("--reselect",action="store_true",help="重新选择已接入账号的可选资源")
+    a.add_argument("--scope",choices=("list","account"),help="list 逐项选择可用资源，account 显示账号内全部合规资源")
     a.add_argument("--apply",choices=("on","off"),help="开启或关闭审批后的实际创建")
     args=a.parse_args()
     ses=boto3.Session(region_name=args.region)
@@ -356,7 +369,7 @@ def main():
                 print("\n开启前检查")
                 bad=verify(ses.client,current,p)
                 require(not bad,"检查未通过，未开启实际创建。请先不带 --apply 执行一次更新 "+"、".join(bad))
-            if args.reselect:
+            if args.reselect or (args.scope and args.scope!=("account" if "scope" in p else "list")):
                 p=choose_policy(ses.client("ec2"),account,region,args,p)
     else:
         require(not args.check,"当前账号没有 GitProbe 堆栈")
